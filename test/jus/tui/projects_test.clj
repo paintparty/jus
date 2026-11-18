@@ -270,7 +270,7 @@
                _ (is (not (fs/exists? path)))
                [saved load-command] (complete (event confirm :enter))
                [listed _] (complete [saved load-command])
-               [tasks _] (event listed :enter)
+               [tasks _] (event (first (event listed :down)) :enter)
                [viewer _] (complete (event tasks :enter))
                [paged _] (event viewer :page-down)
                [end _] (event paged :end)
@@ -354,7 +354,7 @@
     (is (not (str/includes? screen "14 days")))
     (is (str/includes? screen "R: refresh projects list"))))
 
-(deftest opening-and-refreshing-projects-reloads-config-and-selects-the-first-project
+(deftest opening-and-refreshing-projects-reloads-config-and-selects-add
   (temporary
    (fn [root]
      (let [config-path (fs/path root "config.edn")
@@ -370,12 +370,12 @@
          (write-config! [(str first-project)])
          (let [[opened _] (complete (event initial :enter))
                [main _] (event opened :escape)]
-           (is (= 1 (:menu-idx opened)))
-           (is (str/includes? (core/strip-ansi (core/view opened)) "> first"))
+           (is (= 0 (:menu-idx opened)))
+           (is (str/includes? (core/strip-ansi (core/view opened)) "> Add an existing project"))
            (write-config! [(str second-project)])
            (let [[reopened _] (complete (event main :enter))]
              (is (= [(str second-project)] (config/project-paths (:global-config reopened))))
-             (is (str/includes? (core/strip-ansi (core/view reopened)) "> second"))
+             (is (str/includes? (core/strip-ansi (core/view reopened)) "> Add an existing project"))
              (write-config! [])
              (let [[refreshed _] (complete (event reopened "r"))]
                (is (= 0 (:menu-idx refreshed)))
