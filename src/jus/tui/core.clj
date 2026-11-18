@@ -12,6 +12,7 @@
             [jus.tui.footer :as footer]
             [jus.tui.data :as data]
             [jus.tui.generator :as generator]
+            [jus.tui.fiddles :as fiddles]
             [jus.tui.menu :as menu]
             [jus.tui.markdown :as markdown]
             [jus.tui.news :as news]
@@ -19,7 +20,8 @@
             [jus.tui.news.ui :as news-ui]
             [jus.tui.projects :as projects]
             [jus.tui.repls :as repls]
-            [jus.tui.style :as style :refer [error-prefix]])
+            [jus.tui.style :as style :refer [error-prefix]]
+            [jus.tui.terminal :as terminal])
   (:import (java.lang ProcessBuilder$Redirect)
            (java.nio.file Files LinkOption)
            (org.jline.utils Signals)))
@@ -180,6 +182,7 @@
   (case step
     :project-template "Project type (creates a deps.edn project)"
     :project-name  "Project name"
+    :fiddle-confirm "Confirm fiddle destination"
     :group         "Group ID for artifact (e.g., io.github.gbelson or com.hooli)"
     :source-layout "Source namespace layout"
     :developer     "Developer"
@@ -309,18 +312,23 @@
           (assoc :menu-idx parent-idx :error nil)))
     (assoc state :step :main-menu :menu-idx 0 :error nil)))
 
+(defn- fiddle? [state] (= 2 (:template-idx state)))
+
+(defn- wizard-steps [state]
+  (if (fiddle? state) [:project-template :project-name :fiddle-confirm] steps))
+
 (defn current-step-index [state]
-  (.indexOf steps (effective-step (:step state))))
+  (.indexOf (wizard-steps state) (effective-step (:step state))))
 
 (defn next-step [state]
   (let [idx (current-step-index state)]
-    (when (< idx (dec (count steps)))
-      (nth steps (inc idx)))))
+    (when (< idx (dec (count (wizard-steps state))))
+      (nth (wizard-steps state) (inc idx)))))
 
 (defn prev-step [state]
   (let [idx (current-step-index state)]
     (when (pos? idx)
-      (nth steps (dec idx)))))
+      (nth (wizard-steps state) (dec idx)))))
 
 (declare executable-available?
          build-browse-items
@@ -342,7 +350,7 @@
       (cond-> (assoc new-state :max-step-idx (max (:max-step-idx state) new-idx))
         (= actual-ns :project-name)
         (assoc-in [:project-name :placeholder]
-                  (if (zero? (:template-idx state)) "my-lib" "my-app"))
+                  (case (:template-idx state) 0 "my-lib" 2 "my-fiddle" "my-app"))
         (and (= actual-ns :group) (:group-entry? new-state))
         (update :group-name text-input/focus)
         (and (= actual-ns :developer) (empty? (config/developers (:global-config new-state))))
@@ -351,6 +359,8 @@
         (= actual-ns :project-path)      (assoc :nav-idx 0)
         (= actual-ns :parent-dir-select) (assoc :parent-dirs-idx 0)
         (= actual-ns :path-confirm-final) (assoc :final-idx 0)
+        (= actual-ns :fiddle-confirm)
+        (assoc :fiddle-config-source (config/update-source (config/global-config-path)))
         (and (= actual-ns :path-confirm)
              (not= (:path-mode state) "list"))
         (assoc :nav-path  start
@@ -484,7 +494,8 @@
   "Absolute path where the project will be created."
   [state]
   (let [pn       (text-input/value (:project-name state))
-        nav-path (:nav-path state)]
+        nav-path (if (fiddle? state)
+                   (config/fiddle-dir (:global-config state)) (:nav-path state))]
     (str (fs/path (resolve-path (str (or nav-path (System/getProperty "user.dir"))
                                      "/"
                                      pn))))))
@@ -839,15 +850,16 @@
       :else [state nil])))
 
 (defn- dashboard-items [state]
-  (vec (concat [{:label "Add an existing project" :section :add}]
+  (vec (concat (when (seq (config/fiddle-paths (:global-config state)))
+                 [{:label "Browse fiddles" :section :fiddles}])
+               [{:label "Add an existing project" :section :add}]
                (map #(assoc % :section :recent) (get-in state [:catalog :recent]))
                (map #(assoc % :section :other) (get-in state [:catalog :other])))))
 
-(defn- dashboard-default-idx [catalog]
-  (if (or (seq (:recent catalog)) (seq (:other catalog))) 1 0))
+(defn- dashboard-default-idx [_catalog] 0)
 
 (def ^:private dashboard-steps
-  #{:projects :project-location-choice :project-favorites :project-browse
+  #{:projects :fiddles :fiddle-view :project-location-choice :project-favorites :project-browse
     :project-add-confirm :project-tasks :project-readme})
 
 (defn- browse-existing-project [state directory mode]
@@ -865,11 +877,19 @@
      (program/cmd
       (fn []
         (try
-          (let [{:keys [config error]} (config/load-config-result (config/global-config-path))]
-            (when error (throw error))
+          (let [{:keys [config error]} (config/load-config-result (config/global-config-path))
+                _ (when error (throw error))
+                fiddle-catalog (fiddles/catalog (config/fiddle-paths config))
+                fiddle-paths (set (map :path fiddle-catalog))]
             {:type :dashboard-loaded :request request :config config
-             :catalog (projects/catalog (config/project-paths config)
-                                        (System/currentTimeMillis))})
+             :fiddle-catalog fiddle-catalog
+             :catalog (projects/catalog
+                       (remove (fn [path]
+                                 (contains? fiddle-paths
+                                            (try (projects/canonical-path path)
+                                                 (catch Exception _ path))))
+                               (config/project-paths config))
+                       (System/currentTimeMillis))})
           (catch Exception error
             {:type :dashboard-loaded :request request :error (.getMessage error)}))))]))
 
@@ -881,9 +901,10 @@
 (declare render-menu-overflow-row display-user-path)
 
 (defn- project-task-items [state]
-  (cond-> [{:id :readme :label "Read the README" :desc "Display the existing README.md"}]
-    (not (:project-changelog? state))
-    (conj {:id :changelog :label "Create a CHANGELOG" :desc "Create a blank CHANGELOG.md"})))
+  (conj (cond-> [{:id :readme :label "Read the README" :desc "Display the existing README.md"}]
+          (not (:project-changelog? state))
+          (conj {:id :changelog :label "Create a CHANGELOG" :desc "Create a blank CHANGELOG.md"}))
+        {:id :terminal-tab :label "Open in a new terminal tab" :desc "Start a shell in the project directory"}))
 
 (defn- readme-page [state]
   (content/page-lines (get-in state [:readme :lines] [""]) (:term-width state)
@@ -918,9 +939,11 @@
       (if (= (:request message) (:dashboard-request state))
         [(cond-> (assoc state :dashboard-loading? false :error (:error message))
            (not (:error message)) (assoc :catalog (:catalog message)
-                                          :global-config (:config message))
+                                          :global-config (:config message)
+                                          :fiddle-catalog (:fiddle-catalog message))
            (and (not (:error message)) (= :projects step))
-           (assoc :menu-idx (dashboard-default-idx (:catalog message)))) nil]
+           (assoc :menu-idx (dashboard-default-idx (:catalog message)))
+           (:refresh-fiddles? state) (assoc :step :fiddles :menu-idx 0 :refresh-fiddles? false)) nil]
         [state nil])
 
       (= :project-added (:type message))
@@ -954,12 +977,20 @@
                                   :project-task-message (str "✓ Wrote " (display-user-path (:path message))))) nil]
         [state nil])
 
+      (= :project-tab-opened (:type message))
+      (if (= (:request message) (:dashboard-request state))
+        [(assoc state :dashboard-busy? false :error (:error message)
+                :project-task-message (when-not (:error message) "✓ Opened a new terminal tab.")) nil]
+        [state nil])
+
       (:dashboard-busy? state) [state nil]
 
       escape?
       [(case step
          :projects (assoc state :step :main-menu
                           :menu-idx (.indexOf (main-menu-choices) :projects) :error nil)
+         :fiddles (assoc state :step :projects :menu-idx 0 :error nil)
+         :fiddle-view (assoc state :step :fiddles :menu-idx (:fiddle-menu-idx state) :error nil)
          :project-add-confirm (assoc state :step :project-browse :nav-idx 0 :error nil)
          :project-favorites (assoc state :step :project-location-choice :menu-idx 0 :error nil)
          :project-browse (assoc state
@@ -973,14 +1004,33 @@
                                 :readme-request nil :readme-rendering? false)
          (dashboard-back state)) nil]
 
+      (= step :fiddles)
+      (let [items (:fiddle-catalog state)
+            selected (nth items (:menu-idx state) nil)]
+        (cond
+          up? [(update state :menu-idx #(max 0 (dec %))) nil]
+          down? [(update state :menu-idx #(max 0 (min (dec (count items)) (inc %)))) nil]
+          (msg/key-match? message "r") (dashboard-load (assoc state :refresh-fiddles? true))
+          (and enter? selected)
+          (if (:missing? selected)
+            [(assoc state :error "Fiddle directory is unavailable.") nil]
+            (let [path (str (fs/path (:path selected) "scratch.clj"))
+                  lines (try (str/split-lines (slurp path))
+                             (catch Exception e [(str "Unable to read scratch.clj: " (.getMessage e))]))]
+              [(assoc state :step :fiddle-view :selected-project selected
+                      :fiddle-menu-idx (:menu-idx state) :readme-offset 0
+                      :readme {:path path :lines lines} :error nil) nil]))
+          :else [state nil]))
+
       (= step :projects)
       (let [items (dashboard-items state)
             selected (nth items (:menu-idx state) nil)]
         (cond
           enter?
-          (if (= :add (:section selected))
-            [(assoc state :step :project-location-choice :menu-idx 0
-                    :project-menu-idx (:menu-idx state) :error nil) nil]
+          (case (:section selected)
+            :fiddles [(assoc state :step :fiddles :menu-idx 0 :error nil) nil]
+            :add [(assoc state :step :project-location-choice :menu-idx 0
+                         :project-menu-idx (:menu-idx state) :error nil) nil]
             (if (and selected (not (:missing? selected)))
               [(assoc state :step :project-tasks :selected-project selected
                       :project-changelog? (projects/changelog-exists? (:path selected))
@@ -1063,26 +1113,30 @@
         up? [(update state :menu-idx #(max 0 (dec %))) nil]
         down? [(update state :menu-idx #(min (dec (count (project-task-items state))) (inc %))) nil]
         enter?
-        (let [request (random-uuid)]
+        (let [request (random-uuid)
+              task (:id (nth (project-task-items state) (:menu-idx state)))
+              result {:request request
+                      :type (case task
+                              :changelog :changelog-written
+                              :readme :readme-loaded
+                              :terminal-tab :project-tab-opened)}]
           [(assoc state :dashboard-busy? true :dashboard-request request :error nil
                   :project-task-error nil :project-task-message nil)
            (program/cmd
             (fn []
               (try
-                (if (= :changelog (:id (nth (project-task-items state) (:menu-idx state))))
-                  {:type :changelog-written :request request
-                   :path (projects/create-changelog! (:selected-project state))}
-                  {:type :readme-loaded :request request
-                   :readme (markdown/render-readme
-                            (projects/readme (get-in state [:selected-project :path]))
-                            (:term-width state))})
+                (case task
+                  :changelog (assoc result :path (projects/create-changelog! (:selected-project state)))
+                  :readme (assoc result :readme (markdown/render-readme
+                                               (projects/readme (get-in state [:selected-project :path]))
+                                               (:term-width state)))
+                  :terminal-tab (do (terminal/open-tab! (get-in state [:selected-project :path]))
+                                    result))
                 (catch Exception error
-                  {:type (if (= :changelog (:id (nth (project-task-items state) (:menu-idx state))))
-                           :changelog-written :readme-loaded)
-                   :request request :error (.getMessage error)}))))])
+                  (assoc result :error (.getMessage error))))))])
         :else [state nil])
 
-      (= step :project-readme)
+      (#{:project-readme :fiddle-view} step)
       (let [{:keys [offset max-offset visible-lines]} (readme-page state)
             next-offset (cond
                           (or down? (msg/key-match? message "j")) (inc offset)
@@ -1420,7 +1474,7 @@
               :term-height (:term-height state))
        nil]
 
-      (prev-step state)
+      (and (prev-step state) (not (:created-fiddle state)))
       [(go-back state) nil]
 
       :else [state program/quit-cmd])
@@ -1434,18 +1488,40 @@
           :project-template
           (cond
             (msg/key-match? msg "enter") [(advance state) nil]
-            (msg/key-match? msg :up)     [(assoc state :template-idx 0) nil]
-            (msg/key-match? msg :down)   [(assoc state :template-idx 1) nil]
+            (msg/key-match? msg :up)     [(update state :template-idx #(max 0 (dec %))) nil]
+            (msg/key-match? msg :down)   [(update state :template-idx #(min 2 (inc %))) nil]
             :else                        [state nil])
+
+          :fiddle-confirm
+          (if (msg/key-match? msg "enter")
+            (try
+              (let [target (or (:created-fiddle state) (fiddles/create! (output-path state)))
+                    created (assoc state :created-fiddle target
+                                   :results {:template "fiddle" :target-dir target})]
+                (try
+                  (let [path (config/global-config-path)
+                        saved (config/add-fiddle! path target (if (:created-fiddle state)
+                                                               (config/update-source path)
+                                                               (:fiddle-config-source state)))]
+                    (animation/start-success-pause
+                     (assoc created :global-config saved :global-config-exists? true :error nil)))
+                  (catch Exception e
+                    [(assoc created :error (str "Created but not saved: " target "\n" (.getMessage e)
+                                                "\nPress Enter to retry saving.")) nil])))
+              (catch Exception e [(assoc state :error (.getMessage e)) nil]))
+            [state nil])
 
           :project-name
           (cond
             (msg/key-match? msg "enter")
             (let [v   (text-input/value (:project-name state))
-                  err (validate-text v "Project name")]
+                  err (if (fiddle? state) (fiddles/name-error v) (validate-text v "Project name"))]
               (if err
                 [(assoc state :error err) nil]
-                [(advance state) nil]))
+                (try
+                  (when (fiddle? state) (output-path state))
+                  [(advance state) nil]
+                  (catch Exception e [(assoc state :error (.getMessage e)) nil]))))
 
             :else
             (let [[inp cmd] (text-input/text-input-update
@@ -1692,19 +1768,21 @@
 (defn update-fn
   "Dispatch feed results globally, retaining the feed when other screens rebuild state."
   [state message]
-  (cond
-    (= :news-updated (:type message))
-    (if (= (:service-id message) (get-in state [:news-service :id]))
-      [(news-ui/preserve-position state (assoc state :news (:news message)))
-       (news-runtime/next-update-command (:news-service state))]
-      [state nil])
+  (let [[next-state command]
+        (cond
+          (= :news-updated (:type message))
+          (if (= (:service-id message) (get-in state [:news-service :id]))
+            [(news-ui/preserve-position state (assoc state :news (:news message)))
+             (news-runtime/next-update-command (:news-service state))]
+            [state nil])
 
-    (and (news-ui/steps (:step state)) (not (msg/window-size? message)))
-    (news-ui/update-screen state message)
+          (and (news-ui/steps (:step state)) (not (msg/window-size? message)))
+          (news-ui/update-screen state message)
 
-    :else
-    (let [[next-state command] (update-app state message)]
-      [(merge next-state (select-keys state [:news :news-service])) command])))
+          :else
+          (let [[next-state command] (update-app state message)]
+            [(merge next-state (select-keys state [:news :news-service])) command]))]
+    [(news-ui/prepare-reader next-state) command]))
 
 ;; VVVVVVVV           VVVVVVVVIIIIIIIIIIEEEEEEEEEEEEEEEEEEEEEEWWWWWWWW                           WWWWWWWW
 ;; V::::::V           V::::::VI::::::::IE::::::::::::::::::::EW::::::W                           W::::::W
@@ -1732,7 +1810,7 @@
   [state]
   (let [idx     (current-step-index state)
         max-idx (:max-step-idx state)
-        total   (count steps)
+        total   (count (wizard-steps state))
         tw      (or (:term-width state) 80)
         prefix  (str "Step " (inc idx) "/" total "  ")
         fixed-prefix
@@ -1762,7 +1840,7 @@
   "Compact step counter with one star per logical wizard step."
   [state]
   (let [idx   (current-step-index state)
-        total (count steps)
+        total (count (wizard-steps state))
         stars (->> (range total)
                    (map #(if (<= % idx) "★" "☆"))
                    (str/join " "))]
@@ -2453,23 +2531,29 @@
 (defn- render-dashboard [state]
   (let [step (:step state)
         selected (:selected-project state)
-        page (when (= step :project-readme) (readme-page state))]
+        page (when (#{:project-readme :fiddle-view} step) (readme-page state))
+        prompt (case step
+                 :projects "Select Project"
+                 :fiddles "Browse fiddles"
+                 :fiddle-view (str (:path selected) " / scratch.clj")
+                 :project-location-choice "Select location for existing project"
+                 :project-favorites "Choose a favorite directory to browse"
+                 :project-browse "Navigate and select an existing project directory"
+                 :project-add-confirm nil
+                 :project-tasks (str "Select a task for the project: " (:label selected))
+                 :project-readme (display-user-path (get-in state [:readme :path])))]
     (str (main-menu-logo-prefix) main-menu-logo-with-nav
          (style/italic "Command Central")
          (when (#{:project-tasks :project-readme} step)
            (str nav-separator (style/italic (:label selected))))
-         "\n\n\n  "
-         (case step
-           :projects "Select Project"
-           :project-location-choice "Select location for existing project"
-           :project-favorites "Choose a favorite directory to browse"
-           :project-browse "Navigate and select an existing project directory"
-           :project-add-confirm "Confirm adding this project"
-           :project-tasks (str "Select a task for the project: " (:label selected))
-           :project-readme (display-user-path (get-in state [:readme :path])))
-         "\n"
+         "\n\n\n"
+         (when prompt (str "  " prompt "\n"))
          (case step
            :projects (render-project-catalog state)
+           :fiddles (render-list (mapv #(str (:label %) (when (:missing? %) " (unavailable)"))
+                                        (:fiddle-catalog state))
+                                  (:menu-idx state) (:term-width state) (menu-row-capacity state))
+           :fiddle-view (:rendered page)
            :project-location-choice
            (render-list (location-choice-items (:global-config state))
                         (:menu-idx state) (:term-width state) (menu-row-capacity state))
@@ -2580,7 +2664,8 @@
       (str "\n"
            (style/primary (str project-created-at path))
            "\n\n"
-           "    Run `bbtl` from the project root to launch tasks."))
+           (if (fiddle? state) "    Open scratch.clj to start experimenting."
+             "    Run `bbtl` from the project root to launch tasks.")))
 
     ;; Confetti animation
     (:confetti state)
@@ -2598,7 +2683,8 @@
            (-> path (str/split #"/") last)
            "\n\n"
            "  cd " path "\n\n"
-           "  Run bbtl from the project root to select and run tasks (installed separately)."
+           (if (fiddle? state) "  Open scratch.clj to start experimenting."
+             "  Run bbtl from the project root to select and run tasks (installed separately).")
            (when (= "lib" (:template r))
              (str "\n\n"
                   "  To publish this library to Clojars:\n"
@@ -2646,10 +2732,15 @@
            "\n"
            (case step
              :project-template
-             (render-list ["Library" "App"]
+             (render-list ["Library" "App" "Fiddle"]
                           (:template-idx state)
                           (:term-width state)
                           (menu-row-capacity state))
+
+             :fiddle-confirm
+             (str "  " (output-path state) "\n\n"
+                  (render-list [(if (:created-fiddle state) "Retry saving fiddle" "Create fiddle")]
+                               0 (:term-width state) 1))
 
              :project-name
              (render-text-field (:project-name state) (:term-width state))
@@ -2924,7 +3015,10 @@
            opening? true]
       (let [channels (:channels (config/news-settings (:global-config state)))
             service (when (seq channels) (news-runtime/start! channels (:news state)))
-            state (-> state (assoc :news-service service) (assoc-in [:news :channels] channels))
+            state (-> state
+                      (assoc :news-service service)
+                      (assoc :news (or (:initial-state service) (:news state)))
+                      (assoc-in [:news :channels] channels))
             final-state (try
                           (program/run {:init       #(let [[initial command]
                                                            (if opening?

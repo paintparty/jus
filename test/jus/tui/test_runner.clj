@@ -11,7 +11,8 @@
                  'jus.tui.content-test
                  'jus.tui.markdown-test
                  'repl-handoff.launch-test]
-   :integration ['jus.tui.projects-test
+   :integration ['jus.tui.fiddles-test
+                 'jus.tui.projects-test
                  'jus.tui.config-test
                  'jus.tui.generator-test]})
 

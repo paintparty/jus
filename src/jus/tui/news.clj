@@ -3,7 +3,7 @@
   (:require [clojure.set :as set])
   (:import (java.time Instant LocalDate ZoneOffset)))
 
-(def refresh-ms 300000)
+(def refresh-ms 1800000)
 
 (defn today [^Instant now]
   (LocalDate/ofInstant now ZoneOffset/UTC))

@@ -166,8 +166,8 @@ and build outputs) and symbolic links are skipped. Each scan is bounded to
 20,000 entries, 24 levels, and one second per project; incomplete scans are
 identified in the dashboard. Opening Command Central automatically reloads
 config and refreshes activity. Press **R** to refresh the projects list while
-the dashboard is open. The first recent project is selected initially; if no
-projects are configured, **Add an existing project** is selected.
+the dashboard is open. **Browse fiddles** is selected initially when fiddles are saved; otherwise
+**Add an existing project** is selected.
 
 **Read the README** opens an existing top-level README, preferring Markdown.
 Markdown is rendered with [Glow](https://github.com/charmbracelet/glow) when it
@@ -180,6 +180,36 @@ are outside this first version.
 **Create a CHANGELOG** appears when the project has no `CHANGELOG.md`. It creates
 the starter changelog without replacing an existing file and reports the result
 below the task menu. The description comes from `deps.edn` metadata or the README.
+
+**Open in a new terminal tab** starts a shell in the selected project directory
+in Ghostty 1.3 or newer on macOS. Jus stays open in the original tab.
+
+## Fiddles
+
+Choose **Fiddle** in the New Project Wizard, enter a name, and confirm the full
+path. Jus creates just `deps.edn` (`{:paths ["."]}`) and `scratch.clj`, with a
+`scratch` namespace and a comment-form example. Open that file in your editor
+to experiment. No extra dependencies or REPL startup are required by the wizard.
+
+Fiddles default to `~/jus/fiddles/<name>`. Override the parent directory in your
+existing config:
+
+```clojure
+{:tui {:projects {:fiddle-dir "~/experiments"}}}
+```
+
+Jus automatically saves created fiddle paths under `:fiddle-paths` in that same
+map, preserving other settings. **Browse fiddles** appears first in Command
+Central when paths are saved, and is selected by default. Fiddles appear in
+this separate list, sorted by file modification time. Select one to see its
+full path and scroll through a read-only view of `scratch.clj`. Escape returns
+to the list; **R** refreshes config and activity. Missing directories remain
+visible as unavailable. Edit `:fiddle-paths` to remove saved entries.
+
+Existing destinations are never overwritten. If registration fails after
+creation, the wizard preserves the files and offers **Retry saving fiddle**;
+retrying saves only the path. Fiddles are persistent and are never cleaned up
+automatically.
 
 ## Newsfeed
 
@@ -194,25 +224,32 @@ Add public Clojurians archive channels to `~/.config/jus/config.edn`
 
 Restart Jus after changing subscriptions. **Newsfeed** appears only when channels
 are configured. Choose a channel to read its top-level posts from the last seven
-UTC calendar days, newest first. Counts are recent posts, rather than unread
+UTC calendar days, oldest first, with the latest posts at the bottom. Counts are recent posts, rather than unread
 messages. Empty channels remain visible with `(0)`.
 
-History loads in the background. Refreshes run about every five minutes while
-Jus is open, checking today and yesterday for delayed archive updates. Posts
-discovered after the initial history loads are marked **NEW** for this session.
-There is no Slack login or persistent read tracking. Replies and reactions stay
-in the [public archive](https://clojurians-log.clojureverse.org/), linked from
-each post. The feed's freshness depends on that archive.
+Newsfeed is currently in a development-only static mode: it displays the existing
+local cache without contacting the archive or changing the cache. The source
+switch `fetch-enabled?` in `jus.tui.news.runtime` controls live fetching. Cached
+posts remain visible even after their original seven-day window passes.
 
-Use arrows to scroll, Space/PgDn/PgUp to page, Home/End to jump, and Escape to
-return to channels. Links are underlined and clickable in terminals that support
-them. Network errors preserve cached posts and trigger slower retries.
-An absent or empty `:channels` vector disables news and its background requests.
+When live fetching is enabled, Jus caches the last seven UTC days and reserves
+refresh batches at most once every 30 minutes while open. It fetches missing days
+and checks today and yesterday for delayed updates, with sequential requests and
+backoff on errors. There is no Slack login or persistent read tracking.
+
+Links use the text supplied by the archive. When the archive only supplies a
+URL, Jus uses a short label based on the destination. Older cache entries may
+show extra text where the original link boundaries were lost.
+
+**View in Slack** opens the original message in the Slack desktop app.
+**Web** gives you the regular Slack permalink for the same message. The
+source mapping `slack-channel-ids` in `jus.tui.news.archive` currently includes
+`announcements` and `ai-assisted-coding`; other channels show “Slack link unavailable” until their IDs
+are added. Slack access requires membership in the workspace. Use arrows to scroll,
+Space/PgDn/PgUp to page, Home/End to jump, and Escape to return to channels.
 
 ## Roadmap 
 Based on usage patterns and subject to community feedback going forward, here is a short list of features being considered:
-
-- Support a [Quickstart/Fiddle wizard flow](https://github.com/paintparty/jus/issues/6)
 
 - Support idiomatic new project templates for additional dialects. Currently, the new project wizard produces a deps.edn project structure and bb.edn for JVM clojure projects. In order of priority, support is planned for:
 

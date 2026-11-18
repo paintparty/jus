@@ -265,10 +265,10 @@
       (z/assoc loc key (assoc-in {} more value)))
     (z/assoc loc key value)))
 
-(defn add-project!
+(defn- add-path!
   "Append a canonical project path, preserving comments and unrelated config.
    Refuses to replace config changed since the confirmation screen."
-  [path project-path expected-source]
+  [path project-path expected-source collection-key]
   (let [canonical (projects/canonical-path project-path)
         source (update-source path)]
     (when-not (fs/directory? canonical)
@@ -276,14 +276,16 @@
     (when-not (= source expected-source)
       (throw (ex-info "Config changed. Go back and confirm the project again." {})))
     (let [data (if source (edn/read-string source) {})
-          existing (project-paths data)]
+          existing (get-in (normalize-config data) [:tui :projects collection-key] [])]
+      (when-not (and (vector? existing) (every? string? existing))
+        (throw (ex-info "Saved paths must be a vector of directory paths." {})))
       (if (some #{canonical} (map projects/canonical-path existing))
         (normalize-config data)
         (let [root (z/of-string (or source "{}"))
-              paths-loc (some-> root (z/get :tui) (z/get :projects) (z/get :paths))
+              paths-loc (some-> root (z/get :tui) (z/get :projects) (z/get collection-key))
               edited (if paths-loc
                        (z/append-child paths-loc canonical)
-                       (assoc-in-source root [:tui :projects :paths] [canonical]))
+                       (assoc-in-source root [:tui :projects collection-key] [canonical]))
               output (z/root-string edited)
               ;; Follow a user's config symlink without replacing the link itself.
               ^Path target (if (config-exists? path)
@@ -306,3 +308,21 @@
                                         StandardCopyOption/REPLACE_EXISTING]))
               (normalize-config (edn/read-string output))
               (finally (Files/deleteIfExists temp)))))))))
+
+(defn add-project! [path project-path expected-source]
+  (add-path! path project-path expected-source :paths))
+
+(defn fiddle-paths [config]
+  (let [paths (get-in config [:tui :projects :fiddle-paths] [])]
+    (when-not (and (vector? paths) (every? string? paths))
+      (throw (ex-info ":fiddle-paths must be a vector of paths." {})))
+    paths))
+
+(defn fiddle-dir [config]
+  (let [directory (get-in config [:tui :projects :fiddle-dir] "~/jus/fiddles")]
+    (when-not (and (string? directory) (not (str/blank? directory)))
+      (throw (ex-info ":fiddle-dir must be a nonblank path." {})))
+    directory))
+
+(defn add-fiddle! [path fiddle-path expected-source]
+  (add-path! path fiddle-path expected-source :fiddle-paths))

@@ -244,19 +244,19 @@
     label))
 
 (defn helper-lines
-  "Wrap helper text by visible width, preserving authored lines and rendering links."
-  [text width]
+  "Wrap helper text by visible width, optionally relabeling bare URLs."
+  ([text width] (helper-lines text width identity))
+  ([text width bare-label]
   (let [width (max 1 width)
         wrap-line
         (fn [line]
           (let [tokens (re-seq #"\*\*\*([^*]+)\*\*\*|\*\*([^*]+)\*\*|\[([^\]]+)\]\((https?://[^\s)]+)\)([.,;:!?]?)|([^\s]+)" line)
                 words (mapcat
                        (fn [[_ emphasized bold-text label url punctuation plain]]
-                         (let [source (or emphasized bold-text label plain)
-                               link-url (or url
-                                            (when (and plain
-                                                       (re-matches #"https?://[^\s]+" plain))
-                                              plain))
+                         (let [bare-url (when (and plain (re-matches #"https?://[^\s]+" plain))
+                                          plain)
+                               source (or emphasized bold-text label (some-> bare-url bare-label) plain)
+                               link-url (or url bare-url)
                                emphasized? (some? emphasized)
                                bold? (some? bold-text)
                                pieces (vec
@@ -288,4 +288,4 @@
                           :column (+ (if new-line? 0 column)
                                      (count gap) (count visible-text))}))
                      {:lines [""] :column 0} words))))]
-    (vec (mapcat wrap-line (str/split (str text) #"\n" -1)))))
+    (vec (mapcat wrap-line (str/split (str text) #"\n" -1))))))

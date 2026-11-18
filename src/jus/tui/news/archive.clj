@@ -7,6 +7,21 @@
            (org.jsoup Jsoup)))
 
 (def base-url "https://clojurians-log.clojureverse.org")
+(def ^:private slack-workspace-id "T03RZGPFR")
+;; Slack channel IDs are not present in our saved archive snapshots.
+;; Add verified IDs here to enable links for additional subscribed channels.
+(def slack-channel-ids {"announcements" "C06MAR553"
+                        "ai-assisted-coding" "C068E9L5M2Q"})
+
+(defn slack-links [channel archive-url]
+  (when-let [channel-id (get slack-channel-ids channel)]
+    (when-let [[_ seconds micros] (and (string? archive-url)
+                                       (str/starts-with? archive-url (str base-url "/" channel "/"))
+                                       (re-find #"/(\d{10})\.(\d{6})$" archive-url))]
+      {:desktop (str "slack://channel?team=" slack-workspace-id "&id=" channel-id
+                     "&message=" seconds "." micros)
+       :web (str "https://clojurians.slack.com/archives/" channel-id "/p" seconds micros)})))
+
 (def max-page-bytes (* 4 1024 1024))
 
 (defn clean-text
@@ -34,18 +49,31 @@
 (defn- select-one [element suffix]
   (.selectFirst element (str "[class*=__" suffix "]")))
 
-(defn- body-text [body]
+(defn- body-content [body]
   ;; Work on a clone: selecting posts must not alter the source DOM. Jsoup repairs
   ;; the archive's HTML (including pre blocks nested inside paragraphs).
-  (let [body (.clone body)]
+  (let [body (.clone body)
+        marker (str "JUSLINK" (str/replace (str (java.util.UUID/randomUUID)) "-" "") "X")
+        links (atom [])]
     (doseq [el (.select body "script,style,iframe,[class*=__message_head],[class*=__reactions_row]")]
       (.remove el))
     (doseq [el (.select body "a[href]")]
       (when-let [url (safe-url (.absUrl el "href"))]
-        (.text el (if (= (.text el) url) url (str (.text el) " " url)))))
+        (let [index (count @links)]
+          (swap! links conj {:text (clean-text (.wholeText el)) :url url})
+          (.text el (str marker index marker)))))
     (doseq [el (.select body "br")] (.after el "\n"))
     (doseq [el (.select body "pre,blockquote,li")] (.before el "\n") (.after el "\n"))
-    (str/trim (clean-text (.wholeText body)))))
+    (let [text (str/trim (clean-text (.wholeText body)))
+          pattern (re-pattern (str marker "(\\d+)" marker))
+          matcher (re-matcher pattern text)
+          segments (loop [start 0 result []]
+                     (if (.find matcher)
+                       (recur (.end matcher)
+                              (conj result {:text (subs text start (.start matcher))}
+                                    (nth @links (parse-long (.group matcher 1)))))
+                       (conj result {:text (subs text start)})))]
+      {:text (apply str (map :text segments)) :segments segments})))
 
 (defn- parse-page
   "Parse a dated archive page; fail visibly on unexpected markup, not silently empty."
@@ -63,9 +91,10 @@
              link (some-> head (.selectFirst "a[href]") (.absUrl "href") safe-url)]
          (when-not (and body timestamp link)
            (throw (ex-info "The news archive's message format has changed." {})))
-         {:id link :channel channel :timestamp (Instant/parse timestamp)
+         (merge {:id link :channel channel :timestamp (Instant/parse timestamp)
           :author (some-> head (select-one "username_span") .text clean-text not-empty)
-          :text (body-text (select-one row "message_content")) :url link}))
+          :reactions (some-> row (select-one "reactions_row") .text clean-text str/trim not-empty)
+          :url link} (body-content (select-one row "message_content")))))
      (remove (fn [row]
                (some (fn [parent]
                        (some #(str/ends-with? % "__reply_thread") (.classNames parent)))
