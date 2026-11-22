@@ -177,6 +177,12 @@ Use arrows to scroll, Space/PgDn/PgUp to page, Home/End to jump, and Escape to
 return. The README wizard, test wizard, review wizard, and reorientation tasks
 are outside this first version.
 
+**Open README in browser** starts a live preview with [Grip](https://github.com/joeyespo/grip)
+and opens it in your default browser. Install `grip` on your `PATH` to use this task
+(`brew install grip` on macOS or `pip install grip`). Jus starts at port `6419` and
+tries the next port if it is in use. The preview runs until you quit Jus, and Grip
+uses GitHub's Markdown API to render the README.
+
 **Create a CHANGELOG** appears when the project has no `CHANGELOG.md`. It creates
 the starter changelog without replacing an existing file and reports the result
 below the task menu. The description comes from `deps.edn` metadata or the README.
@@ -222,10 +228,11 @@ Add public Clojurians archive channels to `~/.config/jus/config.edn`
        :news {:channels ["announcements" "releases" "events"]}}}
 ```
 
-Restart Jus after changing subscriptions. **Newsfeed** appears only when channels
-are configured. Choose a channel to read its top-level posts from the last seven
-UTC calendar days, oldest first, with the latest posts at the bottom. Counts are recent posts, rather than unread
-messages. Empty channels remain visible with `(0)`.
+The main menu hides **Newsfeed** by default. Set `dev-newsfeed?` in `jus.tui.core`
+to `true` in a development checkout to show it when channels are configured.
+Restart Jus after changing subscriptions. Choose a channel to read its top-level
+posts from the last seven UTC calendar days, oldest first, with the latest posts
+at the bottom. Counts show recent posts. Empty channels remain visible with `(0)`.
 
 Newsfeed is currently in a development-only static mode: it displays the existing
 local cache without contacting the archive or changing the cache. The source

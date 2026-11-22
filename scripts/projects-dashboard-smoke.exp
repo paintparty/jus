@@ -79,14 +79,15 @@ expect_text {demo-project}
 send -- "\033\[B\r"
 expect_text {Select a task for the project:}
 expect_text {Read the README}
+expect_text {Open README in browser}
 expect_text {Open in a new terminal tab}
-send -- "\033\[B\033\[B\r"
+send -- "\033\[B\033\[B\033\[B\r"
 expect_text {Opened a new terminal tab.}
 set channel [open $tab_record r]
 set opened_path [read $channel]
 close $channel
 if {[file normalize $opened_path] ne [file normalize $project]} {error "Opened incorrect project: $opened_path"}
-send -- "\033\[A\033\[A"
+send -- "\033\[A\033\[A\033\[A"
 send -- "\r"
 expect_text {README line 1}
 send -- "\033\[6~"
@@ -95,7 +96,7 @@ send -- "\033\[F"
 expect_text {README line 80}
 send -- "\033"
 expect_text {Select a task for the project:}
-send -- "\033\[B\r"
+send -- "\033\[B\033\[B\r"
 expect_text {✓ Wrote}
 expect_text {CHANGELOG.md}
 set channel [open [file join $project CHANGELOG.md] r]

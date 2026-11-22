@@ -1,14 +1,17 @@
 (ns jus.tui.projects-test
   (:require [babashka.fs :as fs]
+            [babashka.process :as process]
             [charm.ansi.width :as ansi-width]
             [charm.message :as msg]
             [clojure.string :as str]
             [clojure.test :refer [deftest is]]
             [jus.tui.config :as config]
             [jus.tui.core :as core]
+            [jus.tui.grip :as grip]
             [jus.tui.markdown :as markdown]
             [jus.tui.projects :as projects])
-  (:import (java.nio.file Files)
+  (:import (java.io ByteArrayInputStream)
+           (java.nio.file Files)
            (java.nio.file.attribute FileTime)))
 
 (defn- temporary [f]
@@ -40,7 +43,7 @@
                           :catalog {:recent [selected] :other []})
            [tasks _] (event initial :enter)
            before (core/strip-ansi (core/view tasks))
-           [chosen _] (event tasks :down)
+           [chosen _] (event (first (event tasks :down)) :down)
            [written _] (complete (event chosen :enter))
            after (core/strip-ansi (core/view written))
            changelog (str (fs/path root "CHANGELOG.md"))]
@@ -68,7 +71,7 @@
                             :catalog {:recent [selected] :other []})]
          (spit path "")
          (let [[tasks _] (event initial :enter)
-               [chosen _] (event tasks :down)
+               [chosen _] (event (first (event tasks :down)) :down)
                [written _] (complete (event chosen :enter))]
            (is (str/includes? (core/strip-ansi (core/view tasks)) "Create a CHANGELOG"))
            (is (str/includes? (slurp path) "## Unreleased"))
@@ -80,7 +83,7 @@
   (temporary
    (fn [root]
      (let [selected {:path (str root) :label "demo"}
-           state (assoc (core/main-menu-state {}) :step :project-tasks :menu-idx 1
+           state (assoc (core/main-menu-state {}) :step :project-tasks :menu-idx 2
                         :selected-project selected)
            [busy command] (event state :enter)
            ;; Simulate a file appearing after the menu was shown.
@@ -92,15 +95,61 @@
          (is (str/includes? rendered "⊗ ERROR: Changelog not written!"))
          (is (str/includes? rendered "\n    A CHANGELOG.md already exists."))
          (is (str/includes? rendered "> Create a CHANGELOG"))
-         (is (= 1 (:menu-idx failed))))
+         (is (= 2 (:menu-idx failed))))
        (fs/delete path)
        (with-redefs [projects/create-changelog! (fn [_] (throw (ex-info "Permission denied" {})))]
          (let [[failed _] (complete (event state :enter))]
            (is (str/includes? (core/strip-ansi (core/view failed)) "\n    Permission denied"))
-           (is (= 1 (:menu-idx failed)))))
+           (is (= 2 (:menu-idx failed)))))
        (spit (str (fs/path root "deps.edn")) "{:description \"Metadata description\"}")
        (projects/create-changelog! selected)
        (is (str/includes? (slurp (str (fs/path root "CHANGELOG.md"))) "demo: Metadata description"))))))
+
+(deftest project-tasks-open-the-preferred-readme-in-the-browser
+  (temporary
+   (fn [root]
+     (let [readme (str (fs/path root "ReadMe.MARKDOWN"))
+           url "http://127.0.0.1:6420"
+           opened (atom nil)
+           launched (atom nil)
+           stopped (atom false)
+           state (assoc (core/main-menu-state {}) :step :project-tasks :menu-idx 1
+                        :selected-project {:path (str root) :label "demo"})]
+       (spit (str (fs/path root "README.txt")) "Plain README")
+       (spit readme "# Markdown README")
+       (with-redefs-fn
+         {#'grip/port-available? #(not= 6419 %)}
+         (fn []
+           (with-redefs [fs/which (constantly "/bin/grip")
+                         process/process (fn [{:keys [cmd]}]
+                                           (reset! launched cmd)
+                                           {:err (ByteArrayInputStream.
+                                                  (.getBytes (str " * Running on " url "\n") "UTF-8"))})
+                         process/destroy-tree (fn [_] (reset! stopped true))
+                         core/open-url! (fn [address opts] (reset! opened [address opts]) true)]
+             (let [[busy command] (event state :enter)
+                   _ (is (:dashboard-busy? busy))
+                   _ (is (nil? @launched))
+                   [done _] (complete [busy command])
+                   screen (core/strip-ansi (core/view done))]
+               (is (= ["/bin/grip" readme "127.0.0.1:6420"] @launched))
+               (is (= [url {:check-launch? true}] @opened))
+               (is (false? (:dashboard-busy? done)))
+               (is (= :project-tasks (:step done)))
+               (is (str/includes? screen "> Open README in browser"))
+               (is (str/includes? screen (str "Opened README in browser at " url)))
+               (is (false? @stopped)))
+             (with-redefs [core/open-url! (constantly false)]
+               (let [[failed _] (complete (event state :enter))]
+                 (is (str/includes? (:error failed) "Unable to open the README preview"))
+                 (is (nil? (:project-task-message failed)))
+                 (is @stopped))))))
+       (with-redefs [fs/which (constantly nil)]
+         (let [[failed _] (complete (event state :enter))]
+           (is (false? (:dashboard-busy? failed)))
+           (is (= 1 (:menu-idx failed)))
+           (is (str/includes? (:error failed) "Grip is required"))
+           (is (nil? (:project-task-message failed)))))))))
 
 (deftest readme-layout-is-cached-and-resize-results-cannot-overwrite-newer-layouts
   (let [calls (atom [])

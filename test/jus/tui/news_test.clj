@@ -186,13 +186,17 @@
   (let [cfg {:tui {:news {:channels ["events"]}}}
         disabled (assoc (core/main-menu-state {}) :global-config cfg)
         enabled (assoc (core/main-menu-state cfg) :global-config {})]
-    (is (not (some #{:news} (core/main-menu-choices disabled))))
-    (is (some #{:news} (core/main-menu-choices enabled)))
+    (is (not (some #{:news} (core/main-menu-choices enabled))))
+    (is (not (str/includes? (core/strip-ansi (core/view enabled)) "Newsfeed")))
+    (with-redefs [core/dev-newsfeed? true]
+      (is (not (some #{:news} (core/main-menu-choices disabled))))
+      (is (some #{:news} (core/main-menu-choices enabled))))
     (let [picker (assoc disabled :step :news-channels)]
       (is (= picker (first (core/update-fn picker (msg/key-press "enter"))))))))
 
 (deftest channel-navigation-empty-reader-and-background-results
-  (with-redefs [core/flash-on-enter? false]
+  (with-redefs [core/flash-on-enter? false
+                core/dev-newsfeed? true]
     (let [cfg {:tui {:news {:channels ["announcements" "events"]}}}
           base (core/main-menu-state cfg)
           idx (.indexOf (core/main-menu-choices base) :news)

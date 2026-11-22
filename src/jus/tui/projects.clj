@@ -82,8 +82,8 @@
                          {} paths))
             now))
 
-(defn readme
-  "Read an existing top-level README; prefer Markdown, then plain text."
+(defn readme-path
+  "Find an existing top-level README; prefer Markdown, then plain text."
   [directory]
   (let [files (->> (fs/list-dir directory)
                    (filter fs/regular-file?)
@@ -94,11 +94,16 @@
                                  "readme.md" 0 "readme.markdown" 1 "readme" 2 3)
                                (str p)])))]
     (if-let [path (first files)]
-      (do
-        (when (> (Files/size (fs/path path)) (* 2 1024 1024))
-          (throw (ex-info "README is larger than the 2 MB viewer limit." {})))
-        {:path (str path) :text (slurp (str path))})
+      (str path)
       (throw (ex-info "No README found in the project root." {})))))
+
+(defn readme
+  "Read the preferred README for the terminal viewer."
+  [directory]
+  (let [path (readme-path directory)]
+    (when (> (Files/size (fs/path path)) (* 2 1024 1024))
+      (throw (ex-info "README is larger than the 2 MB viewer limit." {})))
+    {:path path :text (slurp path)}))
 
 (defn- changelog-paths
   [directory]

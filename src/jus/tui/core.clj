@@ -11,8 +11,9 @@
             [jus.tui.content :as content]
             [jus.tui.footer :as footer]
             [jus.tui.data :as data]
-            [jus.tui.generator :as generator]
             [jus.tui.fiddles :as fiddles]
+            [jus.tui.generator :as generator]
+            [jus.tui.grip :as grip]
             [jus.tui.menu :as menu]
             [jus.tui.markdown :as markdown]
             [jus.tui.news :as news]
@@ -24,6 +25,7 @@
             [jus.tui.terminal :as terminal])
   (:import (java.lang ProcessBuilder$Redirect)
            (java.nio.file Files LinkOption)
+           (java.util.concurrent TimeUnit)
            (org.jline.utils Signals)))
 
 (def project-created-at "  ✓ Project created at ")
@@ -99,6 +101,7 @@
 
 (def dev-success-sequence? false)
 (def dev-opening-sequence? false)
+(def dev-newsfeed? false)
 
 (def main-menu-items*
   {:success-sequence (let [l "Play Success Sequence"]
@@ -129,7 +132,7 @@
          (when dev-success-sequence? [:success-sequence])
          (when dev-opening-sequence? [:opening-sequence])
          [:wizard :projects :repl :resources :about]
-         (when (seq (get-in state [:news :channels])) [:news])))))
+         (when (and dev-newsfeed? (seq (get-in state [:news :channels]))) [:news])))))
 
 (defn main-menu-items
   ([] (main-menu-items nil))
@@ -716,21 +719,24 @@
                 (into-array LinkOption [LinkOption/NOFOLLOW_LINKS])))
 
 (defn open-url!
-  "Open URL in the user's default browser without blocking the TUI."
-  [url]
-  (try
-    (let [os-name (str/lower-case (System/getProperty "os.name"))
-          command (cond
-                    (str/includes? os-name "mac") "open"
-                    (str/includes? os-name "win") "rundll32"
-                    :else "xdg-open")
-          args    (if (= "rundll32" command)
-                    [command "url.dll,FileProtocolHandler" url]
-                    [command url])]
-      (.start (ProcessBuilder. ^java.util.List args))
-      true)
-    (catch Exception _
-      false)))
+  "Open URL in the user's default browser. With :check-launch?, wait briefly for launcher errors."
+  ([url] (open-url! url {}))
+  ([url {:keys [check-launch?]}]
+   (try
+     (let [os-name (str/lower-case (System/getProperty "os.name"))
+           command (cond
+                     (str/includes? os-name "mac") "open"
+                     (str/includes? os-name "win") "rundll32"
+                     :else "xdg-open")
+           args    (if (= "rundll32" command)
+                     [command "url.dll,FileProtocolHandler" url]
+                     [command url])
+           opener  (.start (ProcessBuilder. ^java.util.List args))]
+       (or (not check-launch?)
+           (not (.waitFor opener 3 TimeUnit/SECONDS))
+           (zero? (.exitValue opener))))
+     (catch Exception _
+       false))))
 
 ;; UUUUUUUU     UUUUUUUUPPPPPPPPPPPPPPPPP   DDDDDDDDDDDDD                  AAA         TTTTTTTTTTTTTTTTTTTTTTTEEEEEEEEEEEEEEEEEEEEEE
 ;; U::::::U     U::::::UP::::::::::::::::P  D::::::::::::DDD              A:::A        T:::::::::::::::::::::TE::::::::::::::::::::E
@@ -901,7 +907,8 @@
 (declare render-menu-overflow-row display-user-path)
 
 (defn- project-task-items [state]
-  (conj (cond-> [{:id :readme :label "Read the README" :desc "Display the existing README.md"}]
+  (conj (cond-> [{:id :readme :label "Read the README" :desc "Display the existing README.md"}
+                 {:id :readme-browser :label "Open README in browser" :desc "Dev preview of the local README with Grip"}]
           (not (:project-changelog? state))
           (conj {:id :changelog :label "Create a CHANGELOG" :desc "Create a blank CHANGELOG.md"}))
         {:id :terminal-tab :label "Open in a new terminal tab" :desc "Start a shell in the project directory"}))
@@ -981,6 +988,13 @@
       (if (= (:request message) (:dashboard-request state))
         [(assoc state :dashboard-busy? false :error (:error message)
                 :project-task-message (when-not (:error message) "✓ Opened a new terminal tab.")) nil]
+        [state nil])
+
+      (= :readme-browser-opened (:type message))
+      (if (= (:request message) (:dashboard-request state))
+        [(assoc state :dashboard-busy? false :error (:error message)
+                :project-task-message (when-let [url (:url message)]
+                                        (str "✓ Opened README in browser at " url))) nil]
         [state nil])
 
       (:dashboard-busy? state) [state nil]
@@ -1115,10 +1129,12 @@
         enter?
         (let [request (random-uuid)
               task (:id (nth (project-task-items state) (:menu-idx state)))
+              project-path (get-in state [:selected-project :path])
               result {:request request
                       :type (case task
                               :changelog :changelog-written
                               :readme :readme-loaded
+                              :readme-browser :readme-browser-opened
                               :terminal-tab :project-tab-opened)}]
           [(assoc state :dashboard-busy? true :dashboard-request request :error nil
                   :project-task-error nil :project-task-message nil)
@@ -1128,9 +1144,12 @@
                 (case task
                   :changelog (assoc result :path (projects/create-changelog! (:selected-project state)))
                   :readme (assoc result :readme (markdown/render-readme
-                                               (projects/readme (get-in state [:selected-project :path]))
+                                               (projects/readme project-path)
                                                (:term-width state)))
-                  :terminal-tab (do (terminal/open-tab! (get-in state [:selected-project :path]))
+                  :readme-browser (assoc result :url
+                                         (grip/open-preview! (projects/readme-path project-path)
+                                                             #(open-url! % {:check-launch? true})))
+                  :terminal-tab (do (terminal/open-tab! project-path)
                                     result))
                 (catch Exception error
                   (assoc result :error (.getMessage error))))))])

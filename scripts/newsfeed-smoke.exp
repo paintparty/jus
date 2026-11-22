@@ -26,6 +26,7 @@ set driver {
            '[jus.tui.news.runtime :as runtime])
   (alter-var-root #'animation/opening-animation? (constantly false))
   (alter-var-root #'core/flash-on-enter? (constantly false))
+  (alter-var-root #'core/dev-newsfeed? (constantly true))
   (alter-var-root #'runtime/fetch-enabled? (constantly true))
   (let [day (java.time.LocalDate/now java.time.ZoneOffset/UTC)
         posts (archive/parse-day "announcements" "2026-11-15"
