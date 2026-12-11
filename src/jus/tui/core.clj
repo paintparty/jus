@@ -9,13 +9,24 @@
             [jus.tui.animation :as animation]
             [jus.tui.config :as config]
             [jus.tui.content :as content]
+            [jus.tui.footer :as footer]
             [jus.tui.data :as data]
+            [jus.tui.fiddles :as fiddles]
             [jus.tui.generator :as generator]
+            [jus.tui.grip :as grip]
             [jus.tui.menu :as menu]
+            [jus.tui.markdown :as markdown]
+            [jus.tui.news :as news]
+            [jus.tui.news.runtime :as news-runtime]
+            [jus.tui.news.ui :as news-ui]
+            [jus.tui.projects :as projects]
             [jus.tui.repls :as repls]
-            [jus.tui.style :as style :refer [error-prefix]])
+            [jus.tui.style :as style :refer [error-prefix]]
+            [jus.tui.terminal :as terminal])
   (:import (java.lang ProcessBuilder$Redirect)
-           (java.nio.file Files LinkOption)))
+           (java.nio.file Files LinkOption)
+           (java.util.concurrent TimeUnit)
+           (org.jline.utils Signals)))
 
 (def project-created-at "  ✓ Project created at ")
 
@@ -47,6 +58,12 @@
   "Terminal width below which community resource menus use the single column
   layout."
   62)
+
+(defn- narrow-resource-menu?
+  "True when the terminal is narrow enough that the focused resource's
+  description is shown below the list instead of in a second column."
+  [state]
+  (< (:term-width state) resource-single-column-width))
 
 (defn- main-menu-logo-prefix
   []
@@ -84,6 +101,7 @@
 
 (def dev-success-sequence? false)
 (def dev-opening-sequence? false)
+(def dev-newsfeed? false)
 
 (def main-menu-items*
   {:success-sequence (let [l "Play Success Sequence"]
@@ -95,6 +113,8 @@
    :wizard           (let [l "New Project Wizard"]
                        {:label     l
                         :nav-label "Project Wizard"})
+   :projects         {:label "Project Dashboard" :nav-label "Project Dashboard"}
+   :news             {:label "Newsfeed" :nav-label "Newsfeed"}
    :repl             (let [l "Launch Interactive REPL"]
                        {:label     l
                         :nav-label l})
@@ -105,14 +125,21 @@
                        {:label     l
                         :nav-label l})})
 
-(defn main-menu-choices []
-  (vec (concat
-        (when dev-success-sequence? [:success-sequence])
-        (when dev-opening-sequence? [:opening-sequence])
-        [:wizard :repl :resources :about])))
+(defn main-menu-choices
+  ([] (main-menu-choices nil))
+  ([state]
+   (vec (concat
+         (when dev-success-sequence? [:success-sequence])
+         (when dev-opening-sequence? [:opening-sequence])
+         [:wizard :projects :repl :resources :about]
+         (when (and dev-newsfeed? (seq (get-in state [:news :channels]))) [:news])))))
 
-(defn main-menu-items []
-  (mapv #(get-in main-menu-items* [% :label]) (main-menu-choices)))
+(defn main-menu-items
+  ([] (main-menu-items nil))
+  ([state]
+   (mapv #(if (= % :news)
+            (str "Newsfeed (" (reduce + 0 (map count (vals (get-in state [:news :messages])))) ")")
+            (get-in main-menu-items* [% :label])) (main-menu-choices state))))
 
 (def rebel-readline-version "0.1.11")
 
@@ -158,6 +185,7 @@
   (case step
     :project-template "Project type (creates a deps.edn project)"
     :project-name  "Project name"
+    :fiddle-confirm "Confirm fiddle destination"
     :group         "Group ID for artifact (e.g., io.github.gbelson or com.hooli)"
     :source-layout "Source namespace layout"
     :developer     "Developer"
@@ -238,11 +266,27 @@
   {:step          :main-menu
    :global-config global-config
    :menu-idx      0
+   :news          (news/initial-state (:channels (config/news-settings global-config)))
    :term-width    80
    :term-height   24
    :global-config-exists? true
    :error         nil
    :done?         false})
+
+(defn- flash-step?
+  "True when Enter on this step confirms a focused list row, so the row
+  flashes before the action. Text entry steps and the summary have no
+  focused row and act immediately."
+  [state]
+  (case (:step state)
+    (:main-menu :repl-menu :resources
+     :project-template :source-layout :license :project-path
+     :parent-dir-select :path-confirm :path-confirm-final)
+    true
+
+    :group     (not (:group-entry? state))
+    :developer (boolean (seq (config/developers (:global-config state))))
+    false))
 
 (defn- menu-screen? [step]
   (boolean (some #{step} [:main-menu :repl-menu :resources])))
@@ -271,18 +315,23 @@
           (assoc :menu-idx parent-idx :error nil)))
     (assoc state :step :main-menu :menu-idx 0 :error nil)))
 
+(defn- fiddle? [state] (= 2 (:template-idx state)))
+
+(defn- wizard-steps [state]
+  (if (fiddle? state) [:project-template :project-name :fiddle-confirm] steps))
+
 (defn current-step-index [state]
-  (.indexOf steps (effective-step (:step state))))
+  (.indexOf (wizard-steps state) (effective-step (:step state))))
 
 (defn next-step [state]
   (let [idx (current-step-index state)]
-    (when (< idx (dec (count steps)))
-      (nth steps (inc idx)))))
+    (when (< idx (dec (count (wizard-steps state))))
+      (nth (wizard-steps state) (inc idx)))))
 
 (defn prev-step [state]
   (let [idx (current-step-index state)]
     (when (pos? idx)
-      (nth steps (dec idx)))))
+      (nth (wizard-steps state) (dec idx)))))
 
 (declare executable-available?
          build-browse-items
@@ -304,7 +353,7 @@
       (cond-> (assoc new-state :max-step-idx (max (:max-step-idx state) new-idx))
         (= actual-ns :project-name)
         (assoc-in [:project-name :placeholder]
-                  (if (zero? (:template-idx state)) "my-lib" "my-app"))
+                  (case (:template-idx state) 0 "my-lib" 2 "my-fiddle" "my-app"))
         (and (= actual-ns :group) (:group-entry? new-state))
         (update :group-name text-input/focus)
         (and (= actual-ns :developer) (empty? (config/developers (:global-config new-state))))
@@ -313,6 +362,8 @@
         (= actual-ns :project-path)      (assoc :nav-idx 0)
         (= actual-ns :parent-dir-select) (assoc :parent-dirs-idx 0)
         (= actual-ns :path-confirm-final) (assoc :final-idx 0)
+        (= actual-ns :fiddle-confirm)
+        (assoc :fiddle-config-source (config/update-source (config/global-config-path)))
         (and (= actual-ns :path-confirm)
              (not= (:path-mode state) "list"))
         (assoc :nav-path  start
@@ -446,7 +497,8 @@
   "Absolute path where the project will be created."
   [state]
   (let [pn       (text-input/value (:project-name state))
-        nav-path (:nav-path state)]
+        nav-path (if (fiddle? state)
+                   (config/fiddle-dir (:global-config state)) (:nav-path state))]
     (str (fs/path (resolve-path (str (or nav-path (System/getProperty "user.dir"))
                                      "/"
                                      pn))))))
@@ -483,6 +535,12 @@
 (defn initial-browse-idx
   "Initial selection is always the top section (index 0)."
   [_path] 0)
+
+(defn- location-choice-items [global-config]
+  (vec (concat
+        (when (seq (config/parent-dirs global-config))
+          [{:label "Choose from my favorites..." :type :list}])
+        [{:label "Browse file tree..." :type :browse}])))
 
 (defn config-creation-cmd
   "Async cmd that creates the offered Global config without blocking the TUI."
@@ -524,6 +582,8 @@
                 :else (style/primary ch)))
             message))))
 
+(declare preload-dashboard)
+
 (defn init
   "Charm.clj init. Returns [initial-state cmd]."
   []
@@ -531,7 +591,47 @@
         state (if-not (config/config-exists? path)
                 (assoc (main-menu-state {}) :global-config-exists? false)
                 (main-menu-state (config/load-config path)))]
-    (animation/initialize-main-menu state)))
+    (animation/initialize-main-menu (preload-dashboard state))))
+
+(def flash-on-enter?
+  "Flash the focused menu row (bold, medium purple, bold)
+  before acting on Enter."
+  true)
+
+(def flash-frame-ms 14)
+
+(def ^:dynamic *skip-flash*
+  "Bound true while replaying the Enter that started a flash."
+  false)
+
+(defn flash-tick-cmd
+  "Async cmd that advances the Enter confirmation flash."
+  []
+  (program/cmd (fn []
+                 (Thread/sleep flash-frame-ms)
+                 (msg/key-press "flash-tick"))))
+
+(declare update-fn)
+
+(defn- update-flash
+  "Advance the flash on each tick. After the last frame, replay the Enter that
+  started it so the menu acts as if it had just been pressed."
+  [state msg]
+  (let [{:keys [frame] original :msg} (:flash state)
+        next-frame (inc frame)]
+    (cond
+      (msg/key-match? msg "ctrl+c")
+      (update-fn (dissoc state :flash) msg)
+
+      (not (and (msg/key-press? msg) (= "flash-tick" (:key msg))))
+      [state nil]
+
+      (< next-frame (count style/flash-frame-styles))
+      [(assoc-in state [:flash :frame] next-frame) (flash-tick-cmd)]
+
+      :else
+      (binding [*skip-flash* true]
+        (update-fn (dissoc state :flash) original)))))
 
 (defn generation-tick-cmd
   "Async cmd that advances the generation progress animation."
@@ -621,21 +721,24 @@
                 (into-array LinkOption [LinkOption/NOFOLLOW_LINKS])))
 
 (defn open-url!
-  "Open URL in the user's default browser without blocking the TUI."
-  [url]
-  (try
-    (let [os-name (str/lower-case (System/getProperty "os.name"))
-          command (cond
-                    (str/includes? os-name "mac") "open"
-                    (str/includes? os-name "win") "rundll32"
-                    :else "xdg-open")
-          args    (if (= "rundll32" command)
-                    [command "url.dll,FileProtocolHandler" url]
-                    [command url])]
-      (.start (ProcessBuilder. ^java.util.List args))
-      true)
-    (catch Exception _
-      false)))
+  "Open URL in the user's default browser. With :check-launch?, wait briefly for launcher errors."
+  ([url] (open-url! url {}))
+  ([url {:keys [check-launch?]}]
+   (try
+     (let [os-name (str/lower-case (System/getProperty "os.name"))
+           command (cond
+                     (str/includes? os-name "mac") "open"
+                     (str/includes? os-name "win") "rundll32"
+                     :else "xdg-open")
+           args    (if (= "rundll32" command)
+                     [command "url.dll,FileProtocolHandler" url]
+                     [command url])
+           opener  (.start (ProcessBuilder. ^java.util.List args))]
+       (or (not check-launch?)
+           (not (.waitFor opener 3 TimeUnit/SECONDS))
+           (zero? (.exitValue opener))))
+     (catch Exception _
+       false))))
 
 ;; UUUUUUUU     UUUUUUUUPPPPPPPPPPPPPPPPP   DDDDDDDDDDDDD                  AAA         TTTTTTTTTTTTTTTTTTTTTTTEEEEEEEEEEEEEEEEEEEEEE
 ;; U::::::U     U::::::UP::::::::::::::::P  D::::::::::::DDD              A:::A        T:::::::::::::::::::::TE::::::::::::::::::::E
@@ -754,13 +857,346 @@
            (dissoc :repl-install-copy-mode :error)) nil]
       :else [state nil])))
 
-(defn update-fn
+(defn- dashboard-items [state]
+  (vec (concat (when (seq (config/fiddle-paths (:global-config state)))
+                 [{:label "Browse fiddles" :section :fiddles}])
+               [{:label "Add an existing project" :section :add}]
+               (map #(assoc % :section :recent) (get-in state [:catalog :recent]))
+               (map #(assoc % :section :other) (get-in state [:catalog :other])))))
+
+(defn- dashboard-default-idx [_catalog] 0)
+
+(def ^:private dashboard-steps
+  #{:projects :fiddles :fiddle-view :project-location-choice :project-favorites :project-browse
+    :project-add-confirm :project-tasks :project-readme})
+
+(defn- browse-existing-project [state directory mode]
+  (let [path (projects/canonical-path directory)]
+    (when-not (fs/directory? path)
+      (throw (ex-info "Favorite directory is unavailable. Update [:tui :wizard :paths] in config.edn." {})))
+    (assoc state :step :project-browse :nav-path path :browse-existing? true
+           :project-location-mode mode
+           :nav-items (build-browse-items path) :nav-idx 0 :error nil)))
+
+(defn- dashboard-data []
+  (let [{:keys [config error]} (config/load-config-result (config/global-config-path))
+        _ (when error (throw error))
+        fiddle-catalog (fiddles/catalog (config/fiddle-paths config))
+        fiddle-paths (set (map :path fiddle-catalog))]
+    {:config config
+     :fiddle-catalog fiddle-catalog
+     :catalog (projects/catalog
+               (remove (fn [path]
+                         (contains? fiddle-paths
+                                    (try (projects/canonical-path path)
+                                         (catch Exception _ path))))
+                       (config/project-paths config))
+               (System/currentTimeMillis))}))
+
+(defn- preload-dashboard [state]
+  (try
+    (let [{:keys [config fiddle-catalog catalog]} (dashboard-data)]
+      (assoc state :global-config config :fiddle-catalog fiddle-catalog :catalog catalog))
+    (catch Exception _ state)))
+
+(defn- dashboard-load [state]
+  (let [request (random-uuid)]
+    [(assoc state :step :projects :menu-idx 0 :error nil
+            :dashboard-request request :dashboard-loading? true)
+     (program/cmd
+      (fn []
+        (try
+          (assoc (dashboard-data) :type :dashboard-loaded :request request)
+          (catch Exception error
+            {:type :dashboard-loaded :request request :error (.getMessage error)}))))]))
+
+(defn- dashboard-back [state]
+  (assoc state :step :projects :menu-idx (or (:project-menu-idx state)
+                                           (dashboard-default-idx (:catalog state)))
+         :error nil :dashboard-busy? false))
+
+(declare render-menu-overflow-row display-user-path)
+
+(defn- project-task-items [state]
+  (conj (cond-> [{:id :readme :label "Read the README" :desc "Display the existing README.md"}
+                 {:id :readme-browser :label "Open README in browser" :desc "Dev preview of the local README with Grip"}]
+          (not (:project-changelog? state))
+          (conj {:id :changelog :label "Create a CHANGELOG" :desc "Create a blank CHANGELOG.md"}))
+        {:id :terminal-tab :label "Open in a new terminal tab" :desc "Start a shell in the project directory"}))
+
+(defn- readme-page [state]
+  (content/page-lines (get-in state [:readme :lines] [""]) (:term-width state)
+                      (max 1 (- (:term-height state)
+                                (if (or (:readme-rendering? state)
+                                        (get-in state [:readme :notice])) 19 18)))
+                      (or (:readme-offset state) 0)
+                      {:padding-start 4 :dividers? true
+                       :render-overflow #(render-menu-overflow-row
+                                           (- (:term-width state) 4) %1 %2
+                                           (if (= 1 %2) "line" "lines"))}))
+
+(defn- render-readme-command [state]
+  (let [request (random-uuid)]
+    [(assoc state :readme-request request :readme-rendering? true)
+     (program/cmd
+      (fn []
+        {:type :readme-rendered :request request
+         :readme (markdown/render-readme (:readme state) (:term-width state))}))]))
+
+(defn- update-dashboard [state message]
+  (let [step (:step state)
+        enter? (msg/key-match? message "enter")
+        up? (msg/key-match? message :up)
+        down? (msg/key-match? message :down)
+        escape? (msg/key-match? message :escape)]
+    (cond
+      (msg/key-match? message "ctrl+c")
+      [(assoc state :done? true :exit-code 130) program/quit-cmd]
+
+      (= :dashboard-loaded (:type message))
+      (if (= (:request message) (:dashboard-request state))
+        [(cond-> (assoc state :dashboard-loading? false :error (:error message))
+           (not (:error message)) (assoc :catalog (:catalog message)
+                                          :global-config (:config message)
+                                          :fiddle-catalog (:fiddle-catalog message))
+           (and (not (:error message)) (= :projects step))
+           (assoc :menu-idx (dashboard-default-idx (:catalog message)))
+           (:refresh-fiddles? state) (assoc :step :fiddles :menu-idx 0 :refresh-fiddles? false)) nil]
+        [state nil])
+
+      (= :project-added (:type message))
+      (if (= (:request message) (:dashboard-request state))
+        (if-let [error (:error message)]
+          [(assoc state :dashboard-busy? false :error error) nil]
+          (dashboard-load (assoc state :global-config (:config message)
+                                 :global-config-exists? true :dashboard-busy? false)))
+        [state nil])
+
+      (= :readme-loaded (:type message))
+      (if (= (:request message) (:dashboard-request state))
+        (let [loaded (cond-> (assoc state :dashboard-busy? false :error (:error message))
+                       (:readme message) (assoc :step :project-readme :readme (:readme message)
+                                                :readme-offset 0))]
+          (if (and (:readme message)
+                   (not= (:term-width state) (get-in message [:readme :width])))
+            (render-readme-command loaded)
+            [loaded nil]))
+        [state nil])
+
+      (= :readme-rendered (:type message))
+      (if (and (= step :project-readme) (= (:request message) (:readme-request state)))
+        [(assoc state :readme (:readme message) :readme-rendering? false) nil]
+        [state nil])
+
+      (= :changelog-written (:type message))
+      (if (= (:request message) (:dashboard-request state))
+        [(cond-> (assoc state :dashboard-busy? false :project-task-error (:error message))
+           (:path message) (assoc :project-changelog? true :menu-idx 0
+                                  :project-task-message (str "✓ Wrote " (display-user-path (:path message))))) nil]
+        [state nil])
+
+      (= :project-tab-opened (:type message))
+      (if (= (:request message) (:dashboard-request state))
+        [(assoc state :dashboard-busy? false :error (:error message)
+                :project-task-message (when-not (:error message) "✓ Opened a new terminal tab.")) nil]
+        [state nil])
+
+      (= :readme-browser-opened (:type message))
+      (if (= (:request message) (:dashboard-request state))
+        [(assoc state :dashboard-busy? false :error (:error message)
+                :project-task-message (when-let [url (:url message)]
+                                        (str "✓ Opened README in browser at " url))) nil]
+        [state nil])
+
+      (:dashboard-busy? state) [state nil]
+
+      escape?
+      [(case step
+         :projects (assoc state :step :main-menu
+                          :menu-idx (.indexOf (main-menu-choices) :projects) :error nil)
+         :fiddles (assoc state :step :projects :menu-idx 0 :error nil)
+         :fiddle-view (assoc state :step :fiddles :menu-idx (:fiddle-menu-idx state) :error nil)
+         :project-add-confirm (assoc state :step :project-browse :nav-idx 0 :error nil)
+         :project-favorites (assoc state :step :project-location-choice :menu-idx 0 :error nil)
+         :project-browse (assoc state
+                                :step (if (= :list (:project-location-mode state))
+                                        :project-favorites :project-location-choice)
+                                :menu-idx (if (= :list (:project-location-mode state))
+                                            (or (:project-favorite-idx state) 0)
+                                            (dec (count (location-choice-items (:global-config state)))))
+                                :error nil)
+         :project-readme (assoc state :step :project-tasks :menu-idx 0 :error nil
+                                :readme-request nil :readme-rendering? false)
+         (dashboard-back state)) nil]
+
+      (= step :fiddles)
+      (let [items (:fiddle-catalog state)
+            selected (nth items (:menu-idx state) nil)]
+        (cond
+          up? [(update state :menu-idx #(max 0 (dec %))) nil]
+          down? [(update state :menu-idx #(max 0 (min (dec (count items)) (inc %)))) nil]
+          (msg/key-match? message "r") (dashboard-load (assoc state :refresh-fiddles? true))
+          (and enter? selected)
+          (if (:missing? selected)
+            [(assoc state :error "Fiddle directory is unavailable.") nil]
+            (let [path (str (fs/path (:path selected) "scratch.clj"))
+                  lines (try (str/split-lines (slurp path))
+                             (catch Exception e [(str "Unable to read scratch.clj: " (.getMessage e))]))]
+              [(assoc state :step :fiddle-view :selected-project selected
+                      :fiddle-menu-idx (:menu-idx state) :readme-offset 0
+                      :readme {:path path :lines lines} :error nil) nil]))
+          :else [state nil]))
+
+      (= step :projects)
+      (let [items (dashboard-items state)
+            selected (nth items (:menu-idx state) nil)]
+        (cond
+          enter?
+          (case (:section selected)
+            :fiddles [(assoc state :step :fiddles :menu-idx 0 :error nil) nil]
+            :add [(assoc state :step :project-location-choice :menu-idx 0
+                         :project-menu-idx (:menu-idx state) :error nil) nil]
+            (if (and selected (not (:missing? selected)))
+              [(assoc state :step :project-tasks :selected-project selected
+                      :project-changelog? (projects/changelog-exists? (:path selected))
+                      :project-task-message nil :project-task-error nil
+                      :project-menu-idx (:menu-idx state) :menu-idx 0 :error nil) nil]
+              [(assoc state :error "Project directory is unavailable. Update its path in config.edn.") nil]))
+          up? [(update state :menu-idx #(max 0 (dec %))) nil]
+          down? [(update state :menu-idx #(min (dec (count items)) (inc %))) nil]
+          (msg/key-match? message "r")
+          (dashboard-load state)
+          :else [state nil]))
+
+      (= step :project-location-choice)
+      (let [items (location-choice-items (:global-config state))]
+        (cond
+          enter?
+          (if (= :list (:type (nth items (:menu-idx state))))
+            [(assoc state :step :project-favorites :menu-idx 0 :error nil) nil]
+            (try
+              [(browse-existing-project state (str (fs/expand-home "~")) :browse) nil]
+              (catch Exception error [(assoc state :error (.getMessage error)) nil])))
+          up? [(assoc state :menu-idx 0 :error nil) nil]
+          down? [(assoc state :menu-idx (dec (count items)) :error nil) nil]
+          :else [state nil]))
+
+      (= step :project-favorites)
+      (let [favorites (config/parent-dirs (:global-config state))]
+        (cond
+          enter?
+          (if-let [directory (nth favorites (:menu-idx state) nil)]
+            (try
+              [(browse-existing-project
+                (assoc state :project-favorite-idx (:menu-idx state)) directory :list) nil]
+              (catch Exception error [(assoc state :error (.getMessage error)) nil]))
+            [state nil])
+          up? [(update state :menu-idx #(max 0 (dec %))) nil]
+          down? [(update state :menu-idx #(min (max 0 (dec (count favorites))) (inc %))) nil]
+          :else [state nil]))
+
+      (= step :project-browse)
+      (cond
+        enter?
+        (if (zero? (:nav-idx state))
+          (try
+            (let [path (projects/canonical-path (:nav-path state))
+                  config-path (str (config/global-config-path))
+                  source (config/update-source config-path)]
+              [(assoc state :step :project-add-confirm :pending-project path
+                      :project-config-path config-path :project-config-source source
+                      :menu-idx 0 :error nil) nil])
+            (catch Exception error [(assoc state :error (.getMessage error)) nil]))
+          (let [path (:path (nth (:nav-items state) (dec (:nav-idx state))))]
+            [(assoc state :nav-path path :nav-items (build-browse-items path)
+                    :nav-idx 0 :error nil) nil]))
+        up? [(update state :nav-idx #(max 0 (dec %))) nil]
+        down? [(update state :nav-idx #(min (count (:nav-items state)) (inc %))) nil]
+        :else [state nil])
+
+      (= step :project-add-confirm)
+      (cond
+        (or up? down?) [(update state :menu-idx #(if (zero? %) 1 0)) nil]
+        enter?
+        (if (= 1 (:menu-idx state))
+          [(assoc state :step :project-browse :nav-idx 0 :error nil) nil]
+          (let [request (random-uuid)]
+            [(assoc state :dashboard-busy? true :dashboard-request request :error nil)
+             (program/cmd
+              (fn []
+                (try
+                  {:type :project-added :request request
+                   :config (config/add-project! (:project-config-path state)
+                                                 (:pending-project state)
+                                                 (:project-config-source state))}
+                  (catch Exception error
+                    {:type :project-added :request request :error (.getMessage error)}))))]))
+        :else [state nil])
+
+      (= step :project-tasks)
+      (cond
+        up? [(update state :menu-idx #(max 0 (dec %))) nil]
+        down? [(update state :menu-idx #(min (dec (count (project-task-items state))) (inc %))) nil]
+        enter?
+        (let [request (random-uuid)
+              task (:id (nth (project-task-items state) (:menu-idx state)))
+              project-path (get-in state [:selected-project :path])
+              result {:request request
+                      :type (case task
+                              :changelog :changelog-written
+                              :readme :readme-loaded
+                              :readme-browser :readme-browser-opened
+                              :terminal-tab :project-tab-opened)}]
+          [(assoc state :dashboard-busy? true :dashboard-request request :error nil
+                  :project-task-error nil :project-task-message nil)
+           (program/cmd
+            (fn []
+              (try
+                (case task
+                  :changelog (assoc result :path (projects/create-changelog! (:selected-project state)))
+                  :readme (assoc result :readme (markdown/render-readme
+                                               (projects/readme project-path)
+                                               (:term-width state)))
+                  :readme-browser (assoc result :url
+                                         (grip/open-preview! (projects/readme-path project-path)
+                                                             #(open-url! % {:check-launch? true})))
+                  :terminal-tab (do (terminal/open-tab! project-path)
+                                    result))
+                (catch Exception error
+                  (assoc result :error (.getMessage error))))))])
+        :else [state nil])
+
+      (#{:project-readme :fiddle-view} step)
+      (let [{:keys [offset max-offset visible-lines]} (readme-page state)
+            next-offset (cond
+                          (or down? (msg/key-match? message "j")) (inc offset)
+                          (or up? (msg/key-match? message "k")) (dec offset)
+                          (or (msg/key-match? message :pgdown)
+                              (msg/key-match? message :page-down)
+                              (msg/key-match? message " ")) (+ offset visible-lines)
+                          (or (msg/key-match? message :pgup)
+                              (msg/key-match? message :page-up)) (- offset visible-lines)
+                          (msg/key-match? message :home) 0
+                          (msg/key-match? message :end) max-offset
+                          :else offset)]
+        [(assoc state :readme-offset (max 0 (min max-offset next-offset))) nil])
+
+      :else [state nil])))
+
+(defn- update-app
   "Charm.clj update. Dispatches on animation state, then wizard step."
   [state msg]
   (cond
     ;; Keep viewport dimensions current during every background phase.
     (msg/window-size? msg)
-    [(animation/resize-state state msg) nil]
+    (let [resized (animation/resize-state state msg)]
+      (if (and (= :project-readme (:step state))
+               (not= (:term-width state) (:term-width resized)))
+        (render-readme-command resized)
+        [resized nil]))
+
+    (dashboard-steps (:step state))
+    (update-dashboard state msg)
 
     (= :repl-install-menu (:step state))
     (update-repl-install state msg)
@@ -903,6 +1339,15 @@
 
       :else [state nil])
 
+    (:flash state)
+    (update-flash state msg)
+
+    (and flash-on-enter?
+         (not *skip-flash*)
+         (flash-step? state)
+         (msg/key-match? msg "enter"))
+    [(assoc state :flash {:frame 0 :msg msg}) (flash-tick-cmd)]
+
     ;; Shared navigation for main, REPL, and resources menus.
     (menu-screen? (:step state))
     (cond
@@ -919,7 +1364,7 @@
       (msg/key-match? msg "enter")
       (case (:step state)
         :main-menu
-        (case (nth (main-menu-choices) (:menu-idx state) nil)
+        (case (nth (main-menu-choices state) (:menu-idx state) nil)
           :success-sequence
           (let [confetti (animation/init-confetti (:term-width state)
                                                   (:term-height state))]
@@ -948,6 +1393,13 @@
 
           :repl [(assoc state :step :repl-menu :menu-idx 0 :error nil
                         :repl-installed (repls/installed-ids)) nil]
+
+          :projects (if (:catalog state)
+                      [(assoc state :step :projects :menu-idx 0 :error nil) nil]
+                      (dashboard-load state))
+
+          :news [(assoc state :step :news-channels :news-index 0
+                        :news-menu-idx (:menu-idx state) :error nil) nil]
 
           :resources
           [(assoc state :step :resources
@@ -1016,7 +1468,7 @@
           (and (= :repl-menu (:step state))
                (msg/key-match? msg "j")))
       (let [limit (case (:step state)
-                    :main-menu (dec (count (main-menu-items)))
+                    :main-menu (dec (count (main-menu-items state)))
                     :repl-menu (dec (count (repls/available-options)))
                     :resources (dec (count (resource-items state)))
                     0)]
@@ -1054,7 +1506,7 @@
               :term-height (:term-height state))
        nil]
 
-      (prev-step state)
+      (and (prev-step state) (not (:created-fiddle state)))
       [(go-back state) nil]
 
       :else [state program/quit-cmd])
@@ -1068,18 +1520,40 @@
           :project-template
           (cond
             (msg/key-match? msg "enter") [(advance state) nil]
-            (msg/key-match? msg :up)     [(assoc state :template-idx 0) nil]
-            (msg/key-match? msg :down)   [(assoc state :template-idx 1) nil]
+            (msg/key-match? msg :up)     [(update state :template-idx #(max 0 (dec %))) nil]
+            (msg/key-match? msg :down)   [(update state :template-idx #(min 2 (inc %))) nil]
             :else                        [state nil])
+
+          :fiddle-confirm
+          (if (msg/key-match? msg "enter")
+            (try
+              (let [target (or (:created-fiddle state) (fiddles/create! (output-path state)))
+                    created (assoc state :created-fiddle target
+                                   :results {:template "fiddle" :target-dir target})]
+                (try
+                  (let [path (config/global-config-path)
+                        saved (config/add-fiddle! path target (if (:created-fiddle state)
+                                                               (config/update-source path)
+                                                               (:fiddle-config-source state)))]
+                    (animation/start-success-pause
+                     (assoc created :global-config saved :global-config-exists? true :error nil)))
+                  (catch Exception e
+                    [(assoc created :error (str "Created but not saved: " target "\n" (.getMessage e)
+                                                "\nPress Enter to retry saving.")) nil])))
+              (catch Exception e [(assoc state :error (.getMessage e)) nil]))
+            [state nil])
 
           :project-name
           (cond
             (msg/key-match? msg "enter")
             (let [v   (text-input/value (:project-name state))
-                  err (validate-text v "Project name")]
+                  err (if (fiddle? state) (fiddles/name-error v) (validate-text v "Project name"))]
               (if err
                 [(assoc state :error err) nil]
-                [(advance state) nil]))
+                (try
+                  (when (fiddle? state) (output-path state))
+                  [(advance state) nil]
+                  (catch Exception e [(assoc state :error (.getMessage e)) nil]))))
 
             :else
             (let [[inp cmd] (text-input/text-input-update
@@ -1173,11 +1647,7 @@
             :else [state nil])
 
           :project-path
-          (let [has-cfg? (seq (config/parent-dirs (:global-config state)))
-                items    (if has-cfg?
-                           [{:label "Choose from my favorites..." :type :list}
-                            {:label "Browse file tree..." :type :browse}]
-                           [{:label "Browse file tree..." :type :browse}])]
+          (let [items (location-choice-items (:global-config state))]
             (cond
               (msg/key-match? msg "enter")
               (let [selected    (nth items (:nav-idx state) nil)
@@ -1187,8 +1657,8 @@
                   :list
                   (if (empty? cfg-parents)
                     [(assoc state
-                            :error (str "No :parent-dirs configured under "
-                                        "[:tui :projects] in config.edn"
+                            :error (str "No paths configured under "
+                                        "[:tui :wizard] in config.edn"
                                         ". Choose Browse instead")) nil]
                     [(-> state
                          (assoc :step      :parent-dir-select
@@ -1327,6 +1797,25 @@
 
           [state nil])))))
 
+(defn update-fn
+  "Dispatch feed results globally, retaining the feed when other screens rebuild state."
+  [state message]
+  (let [[next-state command]
+        (cond
+          (= :news-updated (:type message))
+          (if (= (:service-id message) (get-in state [:news-service :id]))
+            [(news-ui/preserve-position state (assoc state :news (:news message)))
+             (news-runtime/next-update-command (:news-service state))]
+            [state nil])
+
+          (and (news-ui/steps (:step state)) (not (msg/window-size? message)))
+          (news-ui/update-screen state message)
+
+          :else
+          (let [[next-state command] (update-app state message)]
+            [(merge next-state (select-keys state [:news :news-service])) command]))]
+    [(news-ui/prepare-reader next-state) command]))
+
 ;; VVVVVVVV           VVVVVVVVIIIIIIIIIIEEEEEEEEEEEEEEEEEEEEEEWWWWWWWW                           WWWWWWWW
 ;; V::::::V           V::::::VI::::::::IE::::::::::::::::::::EW::::::W                           W::::::W
 ;; V::::::V           V::::::VI::::::::IE::::::::::::::::::::EW::::::W                           W::::::W
@@ -1353,7 +1842,7 @@
   [state]
   (let [idx     (current-step-index state)
         max-idx (:max-step-idx state)
-        total   (count steps)
+        total   (count (wizard-steps state))
         tw      (or (:term-width state) 80)
         prefix  (str "Step " (inc idx) "/" total "  ")
         fixed-prefix
@@ -1383,7 +1872,7 @@
   "Compact step counter with one star per logical wizard step."
   [state]
   (let [idx   (current-step-index state)
-        total (count steps)
+        total (count (wizard-steps state))
         stars (->> (range total)
                    (map #(if (<= % idx) "★" "☆"))
                    (str/join " "))]
@@ -1470,12 +1959,13 @@
     :else         (str x)))
 
 (defn- render-menu-overflow-row
-  [inner-w arrow hidden]
-  (let [content (str "  " arrow " " hidden " more")]
+  ([inner-w arrow hidden] (render-menu-overflow-row inner-w arrow hidden nil))
+  ([inner-w arrow hidden unit]
+  (let [content (str "  " arrow " " hidden " more" (when unit (str " " unit)))]
     (str " " (style/sgr "2" "│")
          (style/secondary content)
          (apply str (repeat (max 0 (- inner-w (count content))) " "))
-         (style/sgr "2" "│"))))
+         (style/sgr "2" "│")))))
 
 (defn- menu-row-capacity
   ([state] (menu-row-capacity state 0))
@@ -1518,7 +2008,7 @@
                            prefix    (if selected? "  > " "    ")
                            text      (str prefix (item-text item))
                            pad       (apply str (repeat (max 0 (- inner-w (count text))) " "))
-                           style-fn  (cond selected? style/primary
+                           style-fn  (cond selected? style/selected
                                            confirm?   identity
                                            :else      identity)]
                        (str " "
@@ -1568,12 +2058,15 @@
   Options:
     :layout  :two-column (default) shows label and description side by side.
              :single-column shows each label on its own row and the
-             description of the focused item only, indented below it."
+             description of the focused item only, indented below it.
+             :desc-footer shows labels only. The caller renders the focused
+             description below the list."
   ([items selected-idx term-width capacity]
    (render-resource-list items selected-idx term-width capacity nil))
   ([items selected-idx term-width capacity {:keys [layout]}]
    (let [inner-w       (- term-width 4)
          single-column? (= :single-column layout)
+         desc-footer?  (= :desc-footer layout)
          label-w       (apply max 0 (map #(count (:label %)) items))
          h-bar         (apply str (repeat (max 0 inner-w) "─"))
          top           (str " " (style/secondary (str "╭" h-bar "╮")))
@@ -1592,14 +2085,18 @@
                                                  (- inner-w (count prefix) label-w menu-column-gap
                                                     (if url 3 0)))
                                     desc    (truncate-with-ellipsis (or desc "") desc-w)
-                                    content (str prefix
-                                                 (format (str "%-" label-w "s") label)
-                                                 (apply str (repeat menu-column-gap " "))
-                                                 desc
-                                                 suffix)
+                                    content (if desc-footer?
+                                              (truncate-with-ellipsis
+                                               (str prefix label suffix)
+                                               inner-w)
+                                              (str prefix
+                                                   (format (str "%-" label-w "s") label)
+                                                   (apply str (repeat menu-column-gap " "))
+                                                   desc
+                                                   suffix))
                                     pad     (apply str (repeat (max 0 (- inner-w (count content))) " "))]
                                 (str " " (style/secondary "│")
-                                     (if selected? (style/primary content) content)
+                                     (if selected? (style/selected content) content)
                                      pad (style/secondary "│"))))))
                         (partial render-menu-overflow-row inner-w))]
      (str/join "\n" (concat [top] (menu-window-rows window inner-w) [bot])))))
@@ -1624,8 +2121,8 @@
   (let [path  (str path)
         slash (str/last-index-of path "/")]
     (if (some? slash)
-      (str (subs path 0 (inc slash)) (style/primary (subs path (inc slash))))
-      (style/primary path))))
+      (str (subs path 0 (inc slash)) (style/selected (subs path (inc slash))))
+      (style/selected path))))
 
 (defn render-browse
   "Two-section bordered box for the browse-mode location picker.
@@ -1642,13 +2139,14 @@
         bot-bar      (str " " (style/secondary (str "╰" h-bar "╯")))
         side         (style/secondary "│")
         nav-path     (:nav-path state)
-        pn           (text-input/value (:project-name state))
+        pn           (when-not (:browse-existing? state)
+                       (text-input/value (:project-name state)))
         items        (or (:nav-items state) [])
         sel-idx      (:nav-idx state)
         top-sel?     (zero? sel-idx)
         capacity     (max 1 (- (or (:term-height state) 24) 16))
         ;; Top row: " > <nav-path>/<project>"  (or "   …" when not selected)
-        out-path     (str nav-path "/" pn)
+        out-path     (if (:browse-existing? state) nav-path (str nav-path "/" pn))
         prefix       (if top-sel? "  > " "    ")
         plain        (str prefix out-path)
         top-pad      (apply str (repeat (max 0 (- inner-w (count plain))) " "))
@@ -1670,7 +2168,7 @@
                              plain-row (str (if selected? "  > " "    ") label)
                              pad       (apply str (repeat (max 0 (- inner-w (count plain-row))) " "))
                              row-text  (if selected?
-                                         (str "  " (style/primary (str "> " label)))
+                                         (str "  " (style/selected (str "> " label)))
                                          (str "    " label))]
                          (str " " side row-text pad side)))
                      (partial render-menu-overflow-row inner-w))]
@@ -1696,7 +2194,7 @@
                  plain     (str (if selected? "  > " "    ") (if selected? path+ path))
                  pad       (apply str (repeat (max 0 (- inner-w (count plain))) " "))
                  content   (str (if selected? (str "  " focused-item-arrow " ") "    ")
-                                (if selected? (style/primary path+) path))]
+                                (if selected? (style/selected path+) path))]
              (str " "
                   (style/secondary "│")
                   content
@@ -1737,11 +2235,11 @@
                            [(menu-blank-row inner-w) bot]))))
 
 (defn help-bar [step]
-  (str "\n\n  "
+  (footer/render (str
        "Enter" (style/secondary (if (= :repl-install-menu step) ": copy,  " ": next,  "))
        "↑↓" (style/secondary ": menus,  ")
        "Esc" (style/secondary ": back,  ")
-       "Ctrl-C" (style/secondary ": quit")))
+       "Ctrl-C" (style/secondary ": quit"))))
 
 (defn- helper-text
   ([s] (helper-text s :secondary))
@@ -1810,7 +2308,7 @@
                                       label-room)
                                      suffix)
                         row (str " " (style/sgr "2" "│")
-                                 (if focused? (style/primary content) content)
+                                 (if focused? (style/selected content) content)
                                  (apply str (repeat (max 0 (- inner (count content))) " "))
                                  (style/sgr "2" "│"))]
                     (cond-> []
@@ -1838,16 +2336,15 @@
         header (if (<= (count (strip-ansi header)) width)
                  header
                  (str "\n" (style/italic
-                            (fit-repl-text (str "  ◒ jus ╱ " label) width))))
+                            (fit-repl-text (str "  " style/logo " jus ╱ " label) width))))
         helper-slot (fn [lines tone]
                       (str "  "
                            (helper-text (str/join "\n  " lines) tone)))
         shared-footer (let [footer (help-bar :repl-install-menu)]
                         (if (<= (count (strip-ansi (last (str/split-lines footer)))) width)
                           footer
-                          (str "\n\n  "
-                               (style/secondary
-                                (fit-repl-text "Enter · ↑↓ · Esc · Ctrl-C" content-width)))))
+                          (footer/render (style/secondary
+                                          (fit-repl-text "Enter · ↑↓ · Esc · Ctrl-C" content-width)))))
         section-gap (if (< height 18) "\n" "\n\n\n")
         items (repl-install-items (:repl-id state))
         selected (:menu-idx state)
@@ -1897,14 +2394,13 @@
       (str header
            "\n\n"
            (helper-slot compact-confirmation-lines :normal)
-           "\n  " (style/secondary "Esc · Ctrl-C")
+           (footer/render (style/secondary "Esc · Ctrl-C"))
            "\n")
 
       copied?
       (str header
            "\n\n\n"
            (helper-slot confirmation-lines :normal)
-           "\n"
            shared-footer
            "\n")
 
@@ -1917,7 +2413,6 @@
            (render-repl-rows items selected width capacity false padded?)
            (when (seq helper)
              (str "\n" (helper-slot helper helper-tone)))
-           "\n"
            shared-footer
            "\n"))))
 
@@ -1938,7 +2433,7 @@
                                                            :nav-label)
                                                        (:resource-labels state)))))))
         items (case step
-                :main-menu (main-menu-items)
+                :main-menu (main-menu-items state)
                 :repl-menu (let [col2-start (->> (repls/available-options)
                                                  (map #(some-> % :label count))
                                                  (apply max)
@@ -1955,13 +2450,18 @@
                                    (repls/available-options)))
                 :resources (resource-items state))
         active-url (:url (active-resource state))
-        error-message (:error state)
+        active-desc (when (and (= step :resources) (narrow-resource-menu? state))
+                      (let [d (:desc (active-resource state))]
+                        (when (seq d) d)))
+        error-message (or (:error state)
+                          (when (= step :main-menu)
+                            (:error (config/news-settings (:global-config state)))))
         error-lines (if error-message
                       (+ (count (str/split-lines error-message))
                          (if (= step :main-menu) 0 1))
                       0)
         capacity (menu-row-capacity state
-                                    (+ (if active-url 1 0) error-lines))]
+                                    (+ (if active-url 1 0) (if active-desc 1 0) error-lines))]
     (str (main-menu-logo-prefix)
          title
          (str "\n\n\n  "
@@ -1983,18 +2483,19 @@
            (= step :resources)
            (render-resource-list items (:menu-idx state) (:term-width state)
                                  capacity
-                                 {:layout (if (< (:term-width state)
-                                                 resource-single-column-width)
-                                            :single-column
+                                 {:layout (if (narrow-resource-menu? state)
+                                            :desc-footer
                                             :two-column)})
            :else (render-list items (:menu-idx state) (:term-width state)
                               capacity))
+         (when active-desc
+           (str "\n  " (truncate-with-ellipsis active-desc
+                                               (- (:term-width state) 4))))
          (when active-url
-           (str "\n  " (style/secondary active-url)))
+           (str "\n  " (style/secondary (str active-url " " open-in-browser-icon))))
          (when error-message
            (str (if (= step :main-menu) "\n  " "\n\n  ")
                 (style/error error-message)))
-         "\n  "
          (help-bar step)
          "\n")))
 
@@ -2006,12 +2507,150 @@
        (style/italic (-> main-menu-items* :about :nav-label))
        "\n\n\n  About Jus\n"
        (content/render about-content (:term-width state))
-       "\n"
        (help-bar :about)
        "\n"))
 
+(defn- render-project-catalog [state]
+  (let [items (dashboard-items state)
+        inner-w (max 4 (- (:term-width state) 4))
+        border (fn [left right]
+                 (str " " (style/secondary
+                           (str left (apply str (repeat inner-w "─")) right))))
+        row (fn [text selected?]
+              (let [width (max 1 (- inner-w 8))
+                    text (if (> (count (strip-ansi text)) width)
+                           (truncate-with-ellipsis (strip-ansi text) width)
+                           text)
+                    padding (max 0 (- inner-w 4 (count (strip-ansi text))))]
+                (str " " (style/secondary "│")
+                     (if selected? (str "  " focused-item-arrow " ") "    ") text
+                     (apply str (repeat padding " ")) (style/secondary "│"))))
+        window (menu/render-window
+                items (:menu-idx state) (max 1 (- (:term-height state) 20))
+                (max 1 (- (:term-height state) 16))
+                (fn [index item]
+                  (let [section (:section item)
+                        first? (or (zero? index)
+                                   (not= section (:section (nth items (dec index)))))
+                        selected? (= index (:menu-idx state))
+                        label (str (:label item) (when (:missing? item) " (unavailable)"))
+                        line (row (if selected? (style/selected label) label) selected?)]
+                    (vec (concat
+                          (when (and first? (pos? index) (>= (:term-height state) 20))
+                            (if (= :add (:section (nth items (dec index))))
+                              [(row "" false)]
+                              [(row "" false)
+                               (row (style/secondary (apply str (repeat (max 0 (- inner-w 8)) "─"))) false)
+                               (row "" false)]))
+                          [line]))))
+                (partial render-menu-overflow-row inner-w))]
+    (str/join "\n" (concat [(border "╭" "╮")]
+                             (menu-window-rows window inner-w)
+                             [(border "╰" "╯")]))))
+
+(defn- render-project-confirmation [state]
+  (let [field (fn [[label value]]
+                (let [chunks (map #(apply str %) (partition-all (max 1 (- (:term-width state) 14)) value))]
+                  (cons (str "  " (format "%-12s" label) (first chunks))
+                        (map #(str (apply str (repeat 14 " ")) %) (rest chunks)))))]
+    (str (str/join "\n"
+                   (mapcat field [["Project:" (:pending-project state)]
+                                  ["Config:" (:project-config-path state)]
+                                  ["Append to:" (if (contains? (:tui (:global-config state)) :dashboard)
+                                                  "[:tui :dashboard :paths]"
+                                                  "[:tui :projects :paths]")]]))
+         "\n" (render-list ["Yes, add project" "Choose a different directory"]
+                             (:menu-idx state) (:term-width state) 2))))
+
+(defn- render-dashboard [state]
+  (let [step (:step state)
+        selected (:selected-project state)
+        page (when (#{:project-readme :fiddle-view} step) (readme-page state))
+        error (:error state)
+        warning-lines (when (and (= step :project-tasks) error (str/includes? error "\n"))
+                        (style/helper-lines error (- (:term-width state) 2)))
+        prompt (case step
+                 :projects "Select Project"
+                 :fiddles "Browse fiddles"
+                 :fiddle-view (str (:path selected) " / scratch.clj")
+                 :project-location-choice "Select location for existing project"
+                 :project-favorites "Choose a favorite directory to browse"
+                 :project-browse "Navigate and select an existing project directory"
+                 :project-add-confirm nil
+                 :project-tasks (str "Select a task for the project: " (:label selected))
+                 :project-readme (display-user-path (get-in state [:readme :path])))]
+    (str (main-menu-logo-prefix) main-menu-logo-with-nav
+         (style/italic "Project Dashboard")
+         (when (#{:project-tasks :project-readme} step)
+           (str nav-separator (style/italic (:label selected))))
+         "\n\n\n"
+         (when prompt (str "  " prompt "\n"))
+         (case step
+           :projects (render-project-catalog state)
+           :fiddles (render-list (mapv #(str (:label %) (when (:missing? %) " (unavailable)"))
+                                        (:fiddle-catalog state))
+                                  (:menu-idx state) (:term-width state) (menu-row-capacity state))
+           :fiddle-view (:rendered page)
+           :project-location-choice
+           (render-list (location-choice-items (:global-config state))
+                        (:menu-idx state) (:term-width state) (menu-row-capacity state))
+           :project-favorites
+           (render-parent-dirs (config/parent-dirs (:global-config state))
+                               (:menu-idx state) (:term-width state) (menu-row-capacity state))
+           :project-browse (render-browse state)
+           :project-add-confirm
+           (render-project-confirmation state)
+           :project-tasks
+           (render-resource-list (project-task-items state)
+                                 (:menu-idx state) (:term-width state) (count (project-task-items state)))
+           :project-readme (:rendered page))
+         (when (= step :projects)
+           (str (when-let [path (:path (nth (dashboard-items state) (:menu-idx state) nil))]
+                  (str "\n  " (style/secondary
+                                  (truncate-with-ellipsis (display-user-path path)
+                                                          (max 1 (- (:term-width state) 4))))))
+                "\n  " (style/secondary
+                          (if (:dashboard-loading? state)
+                            "Refreshing projects list..."
+                            "R: refresh projects list"))
+                (when (some :activity-limited? (concat (get-in state [:catalog :recent])
+                                                       (get-in state [:catalog :other])))
+                  "\n  Activity scan incomplete for some projects; ordering may be approximate.")))
+         (when (and (= step :project-tasks) (:project-task-message state))
+           (str "\n  " (style/success (:project-task-message state))))
+         (when (and (= step :project-tasks) (:project-task-error state))
+           (str "\n  " (style/error "⊗ ERROR: Changelog not written!")
+                "\n" (str/join "\n" (map #(str "    " (style/error %))
+                                          (style/helper-lines (:project-task-error state)
+                                                              (max 1 (- (:term-width state) 4)))))))
+         (when (:dashboard-busy? state)
+           (str "\n  " (if (= step :project-tasks) "Working..." "Adding project...")))
+         (when error
+           (str "\n  " (if warning-lines
+                           (str/join "\n  " warning-lines)
+                           (style/error error))))
+         (when (and page (or (:readme-rendering? state) (get-in state [:readme :notice])))
+           (str "\n  " (style/secondary
+                           (if (:readme-rendering? state)
+                             "Reflowing README..."
+                             (or (get-in state [:readme :notice]) "")))))
+         (footer/render (if page
+           (str "↑↓: scroll, Space/PgDn/PgUp: page, Esc: back  "
+                (inc (:offset page)) "–" (+ (:offset page) (:visible-lines page))
+                "/" (:total-lines page))
+           "Enter: next, ↑↓: menus, Esc: back, Ctrl-C: quit")
+                        (if warning-lines 1 2))
+         "\n")))
+
+(declare view*)
+
 (defn view
   "Charm.clj view. Renders the current state to a string."
+  [state]
+  (binding [style/*flash-frame* (get-in state [:flash :frame])]
+    (view* state)))
+
+(defn- view*
   [state]
   (cond
     (:opening-animation state)
@@ -2031,6 +2670,12 @@
 
     (= :about (:step state))
     (render-about-screen state)
+
+    (news-ui/steps (:step state))
+    (news-ui/render state render-list (str (main-menu-logo-prefix) main-menu-logo-with-nav))
+
+    (dashboard-steps (:step state))
+    (render-dashboard state)
 
     (and (menu-screen? (:step state))
          (not (:success-pause state))
@@ -2060,7 +2705,8 @@
       (str "\n"
            (style/primary (str project-created-at path))
            "\n\n"
-           "    Run `bbtl` from the project root to launch tasks."))
+           (if (fiddle? state) "    Open scratch.clj to start experimenting."
+             "    Run `bbtl` from the project root to launch tasks.")))
 
     ;; Confetti animation
     (:confetti state)
@@ -2078,7 +2724,8 @@
            (-> path (str/split #"/") last)
            "\n\n"
            "  cd " path "\n\n"
-           "  Run bbtl from the project root to select and run tasks (installed separately)."
+           (if (fiddle? state) "  Open scratch.clj to start experimenting."
+             "  Run bbtl from the project root to select and run tasks (installed separately).")
            (when (= "lib" (:template r))
              (str "\n\n"
                   "  To publish this library to Clojars:\n"
@@ -2111,7 +2758,7 @@
            "\n\n"
            (render-list choices choice-idx (:term-width state)
                         (menu-row-capacity state))
-           "\n\n  " (style/secondary "Esc or Ctrl-C: skip")))
+           (footer/render (style/secondary "Esc or Ctrl-C: skip"))))
 
     ;; Wizard steps
     :else
@@ -2126,10 +2773,15 @@
            "\n"
            (case step
              :project-template
-             (render-list ["Library" "App"]
+             (render-list ["Library" "App" "Fiddle"]
                           (:template-idx state)
                           (:term-width state)
                           (menu-row-capacity state))
+
+             :fiddle-confirm
+             (str "  " (output-path state) "\n\n"
+                  (render-list [(if (:created-fiddle state) "Retry saving fiddle" "Create fiddle")]
+                               0 (:term-width state) 1))
 
              :project-name
              (render-text-field (:project-name state) (:term-width state))
@@ -2184,14 +2836,7 @@
              (render-summary state)
 
              :project-path
-             (let [has-cfg? (seq (config/parent-dirs (:global-config state)))
-                   items    (if has-cfg?
-                              [{:label "Choose from my favorites..."
-                                :type  :list}
-                               {:label "Browse file tree..."
-                                :type  :browse}]
-                              [{:label "Browse file tree..."
-                                :type  :browse}])
+             (let [items (location-choice-items (:global-config state))
                    sel      (:nav-idx state)]
                (render-list items sel (:term-width state)
                             (menu-row-capacity state)))
@@ -2200,7 +2845,7 @@
              (let [parent-dirs (config/parent-dirs (:global-config state))]
                (if (empty? parent-dirs)
                  (str "\n  "
-                      (style/primary "No :parent-dirs configured under :tui :projects")
+                      (style/primary "No paths configured under :tui :wizard")
                       "\n\n  "
                       (helper-text "Press Escape to go back and choose Browse instead."))
                  (str (render-parent-dirs
@@ -2214,7 +2859,7 @@
                               (if (str/ends-with? parent-dir "/") parent-dir (str parent-dir "/")))
                             (text-input/value (:project-name state))))
                       "\n\n  "
-                      (helper-text "Add additional parent dirs under :tui :projects in config.edn"))))
+                      (helper-text "Add paths under :tui :wizard in config.edn"))))
 
              :path-confirm
              (render-browse state)
@@ -2239,7 +2884,7 @@
                                                 (str "  " focused-item-arrow " "
                                                      (if is-path?
                                                        (render-path-tail label)
-                                                       (style/primary label)))
+                                                       (style/selected label)))
                                                 (str "    " label))]
                                 (str " " side content pad side)))]
                (str/join "\n" [top-bar
@@ -2256,7 +2901,6 @@
            (if (:forward-alert state)
              (str "\n\n" (style/primary "  ! Press Enter to submit choice and advance to next."))
              "")
-           "\n  "
            (help-bar step)
            "\n"))))
 
@@ -2326,24 +2970,28 @@
 
 (defn- run-child-process!
   [command]
-  (-> (ProcessBuilder. ^java.util.List command)
-      (.inheritIO)
-      (.start)
-      (.waitFor)))
+  ;; Terminal SIGINT reaches both Jus and the child. Keep the supervisor alive
+  ;; while the REPL handles it. Use a caught handler rather than SIG_IGN, which
+  ;; an exec'd child would inherit and could no longer handle normally.
+  (let [previous-int (Signals/register "INT" (reify Runnable (run [_])))]
+    (try
+      (-> (ProcessBuilder. ^java.util.List command)
+          (.inheritIO)
+          (.start)
+          (.waitFor))
+      (finally
+        (Signals/unregister "INT" previous-int)))))
 
 (defn- repl-handoff-classpath []
   (let [resource (io/resource "jus/tui/core.clj")]
     (when-not resource
       (throw (ex-info "Unable to locate jus source root" {})))
-    (-> resource
-        .toURI
-        io/file
-        .getParentFile
-        .getParentFile
-        .getParentFile
-        .getParentFile
-        (io/file "scripts")
-        .getCanonicalPath)))
+    (let [source-root (-> resource .toURI io/file
+                          .getParentFile .getParentFile .getParentFile)
+          scripts-root (io/file (.getParentFile source-root) "scripts")]
+      (str (.getCanonicalPath scripts-root)
+           java.io.File/pathSeparator
+           (.getCanonicalPath source-root)))))
 
 (defn- run-repl!
   ([] (run-repl! :rebel))
@@ -2402,17 +3050,29 @@
         _                            (when error
                                        (config/report-config-load-error!
                                         path error location))
-        initial-state                 (assoc (main-menu-state config)
-                                             :global-config-exists? exists?)]
+        initial-state                 (preload-dashboard
+                                       (assoc (main-menu-state config)
+                                              :global-config-exists? exists?))]
     (loop [state initial-state
            opening? true]
-      (let [final-state (program/run {:init       #(if opening?
-                                                     (animation/initialize-main-menu state)
-                                                     [state nil])
+      (let [channels (:channels (config/news-settings (:global-config state)))
+            service (when (seq channels) (news-runtime/start! channels (:news state)))
+            state (-> state
+                      (assoc :news-service service)
+                      (assoc :news (or (:initial-state service) (:news state)))
+                      (assoc-in [:news :channels] channels))
+            final-state (try
+                          (program/run {:init       #(let [[initial command]
+                                                           (if opening?
+                                                             (animation/initialize-main-menu state)
+                                                             [state nil])]
+                                                       [initial (program/batch command
+                                                                 (news-runtime/next-update-command service))])
                                       :update     #'update-fn
                                       :view       #'view
                                       :ctrl-c     :message
-                                      :alt-screen true})]
+                                      :alt-screen true})
+                          (finally (news-runtime/stop! service)))]
         (cond
           (= :repl (:action final-state))
           (let [exit-code (if-let [executable (:repl-executable final-state)]

@@ -10,15 +10,37 @@
             [jus.tui.repls :as repls]
             [jus.tui.style :as style]
             [clojure.string :as str]
-            [clojure.test :refer [deftest is testing]])
+            [clojure.test :refer [deftest is testing use-fixtures]])
   (:import (java.nio.file Files LinkOption Path)
            (java.nio.file.attribute FileAttribute)))
+
+(use-fixtures :each
+  (fn [t] (with-redefs [core/flash-on-enter? false] (t))))
 
 (def ^:private example-global-config
   (config/project-config
    {:groups ['io.github.example]
     :developers ["Jane Developer"]
     :parent-dirs ["/tmp/projects"]}))
+
+(deftest controls-have-exactly-two-blank-rows-above-them
+  (let [base (core/main-menu-state example-global-config)
+        selected {:label "demo" :path "/tmp/demo"}
+        screens [base
+                 (assoc base :step :about)
+                 (assoc base :step :repl-menu :repl-installed #{})
+                 (assoc base :step :projects :catalog {:recent [] :other []})
+                 (assoc base :step :project-tasks :selected-project selected)
+                 (assoc base :step :project-readme :selected-project selected
+                             :readme {:path "/tmp/demo/README.md" :lines ["README text"]})
+                 (core/project-wizard-state example-global-config)]]
+    (doseq [state screens]
+      (let [lines (str/split-lines (core/strip-ansi (core/view state)))
+            controls (last lines)
+            preceding (take-last 3 (butlast lines))]
+        (is (str/starts-with? controls "  ") (str (:step state)))
+        (is (every? str/blank? (take-last 2 preceding)) (str (:step state)))
+        (is (not (str/blank? (first preceding))) (str (:step state)))))))
 
 (defn- rendered-glyph-cells
   [rendered]
@@ -355,7 +377,7 @@
     (let [global-config example-global-config
           initial       (core/main-menu-state global-config)
           [project _]   (core/update-fn initial (msg/key-press :enter))
-          [resources _] (core/update-fn (assoc initial :menu-idx 2)
+          [resources _] (core/update-fn (assoc initial :menu-idx (.indexOf (core/main-menu-choices) :resources))
                                         (msg/key-press :enter))
           opened        (atom nil)
           [category _]
@@ -364,7 +386,7 @@
                                          true)]
             (let [[category _] (core/update-fn resources (msg/key-press :enter))]
               (core/update-fn category (msg/key-press :enter))))
-          [repl repl-cmd] (core/update-fn (assoc initial :menu-idx 1)
+          [repl repl-cmd] (core/update-fn (assoc initial :menu-idx (.indexOf (core/main-menu-choices) :repl))
                                           (msg/key-press :enter))
           rendered       (core/strip-ansi (core/view initial))]
       (is (= :project-template (:step project)))
@@ -1172,7 +1194,7 @@
     (is (str/includes? rendered "New project path:"))
     (is (str/includes? rendered (style/primary "/tmp/projects/my-lib")))
     (is (str/includes? rendered
-                       (style/secondary "Add additional parent dirs under :tui :projects in config.edn")))))
+                       (style/secondary "Add paths under :tui :wizard in config.edn")))))
 
 (deftest location-browser-follows-focus-within-short-terminal-menus
   (let [height 16
@@ -1980,9 +2002,15 @@
       #(do
          (is (= 23 (#'core/run-repl!)))
          (is (= command @started))
-         (let [classpath (java.io.File. (nth @started 2))]
-           (is (.isAbsolute classpath))
-           (is (.isDirectory classpath)))))))
+         (let [entries (str/split (nth @started 2)
+                                  (re-pattern java.io.File/pathSeparator))
+               [scripts-root source-root] (mapv (fn [entry] (java.io.File. entry)) entries)]
+           (is (= 2 (count entries)))
+           (doseq [entry [scripts-root source-root]]
+             (is (.isAbsolute entry))
+             (is (.isDirectory entry)))
+           (is (.isFile (java.io.File. scripts-root "repl_handoff/launch.clj")))
+           (is (.isFile (java.io.File. source-root "jus/tui/logo.clj"))))))))
 
 (deftest repl-waits-for-a-child-process-on-the-jvm
   (with-redefs-fn {#'core/run-child-process! (constantly 23)}
@@ -2038,3 +2066,49 @@
     (is (= 1 (count (distinct (map height (range 3))))))
     (is (str/includes? (core/render-resource-list resources 1 60 10 {:layout :single-column})
                        (style/primary "      Aggregator")))))
+
+(deftest desc-footer-layout-omits-descriptions-from-the-list
+  (let [resources [{:label "Books" :desc "Official lists" :url "https://a.test"}]
+        out       (core/render-resource-list resources 0 60 10 {:layout :desc-footer})]
+    (is (str/includes? out "Books"))
+    (is (not (str/includes? out "Official lists")))))
+
+(deftest enter-flash-delays-the-menu-action-until-the-last-frame
+  (with-redefs [core/flash-on-enter? true]
+    (let [state     {:step :resources :menu-idx 0 :term-width 80 :term-height 24}
+          [s0 cmd0] (core/update-fn state (msg/key-press :enter))
+          ticks     (count style/flash-frame-styles)
+          final     (loop [s s0 n 1]
+                      (let [[s' _] (core/update-fn s (msg/key-press "flash-tick"))]
+                        (if (and (:flash s') (< n 20)) (recur s' (inc n)) s')))]
+      (is (= 0 (get-in s0 [:flash :frame])))
+      (is (some? cmd0))
+      (is (= 4 ticks))
+      (is (nil? (:flash final)))
+      (is (str/includes? (style/render (nth style/flash-frame-styles 1) "x")
+                         "38;5;141"))
+      (binding [style/*flash-frame* 1]
+        (is (not= (style/selected "x") (style/primary "x")))))))
+
+(deftest background-accent-flash-text-adapts-to-the-terminal-background
+  (let [frame (nth (:background-accent style/flash-presets) 1)
+        render-on (fn [dark?]
+                    (binding [charm.style.color/*dark-background?* dark?]
+                      (style/render frame "x")))]
+    (is (str/includes? (render-on true) "38;5;183"))
+    (is (str/includes? (render-on false) "38;5;92"))))
+
+(deftest enter-flash-covers-wizard-list-steps-but-not-text-entry
+  (with-redefs [core/flash-on-enter? true]
+    (let [wizard (assoc (core/project-wizard-state {})
+                        :term-width 80 :term-height 24)
+          [flashing _] (core/update-fn wizard (msg/key-press :enter))
+          advanced     (loop [s flashing n 0]
+                         (let [[s' _] (core/update-fn s (msg/key-press "flash-tick"))]
+                           (if (and (:flash s') (< n 20)) (recur s' (inc n)) s')))
+          [typing _]   (core/update-fn (assoc wizard :step :project-name)
+                                       (msg/key-press :enter))]
+      (is (some? (:flash flashing)))
+      (is (= :project-template (:step flashing)))
+      (is (= :project-name (:step advanced)))
+      (is (nil? (:flash typing))))))

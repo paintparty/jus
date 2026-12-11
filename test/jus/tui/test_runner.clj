@@ -3,12 +3,17 @@
 
 (def suites
   {:unit        ['charm.render.core-test
+                 'jus.tui.news-test
                  'jus.tui.core-test
                  'jus.tui.repls-test
                  'jus.tui.repl-flow-test
                  'jus.tui.style-test
+                 'jus.tui.content-test
+                 'jus.tui.markdown-test
                  'repl-handoff.launch-test]
-   :integration ['jus.tui.config-test
+   :integration ['jus.tui.fiddles-test
+                 'jus.tui.projects-test
+                 'jus.tui.config-test
                  'jus.tui.generator-test]})
 
 (defn- namespaces-for

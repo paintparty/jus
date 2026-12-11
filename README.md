@@ -22,6 +22,10 @@ Scaffold new projects, launch REPLs, and explore community resources.
 Built on [Babashka](https://babashka.org/) + [Charm](https://github.com/TimoKramer/charm.clj), with help from [cljfmt](https://github.com/weavejester/cljfmt).
 
 Project Wizard dispatches to [deps-new](https://github.com/seancorfield/deps-new).
+Library projects receive jus's README template, filled with the project details,
+dependency coordinate, source namespace, date, and selected license.
+They also include a git dependency guide and `bb git-deps-docs` to refresh it
+after tagging a release (`bb git-deps-docs v0.1.0` selects a specific tag).
 
 <br>
 
@@ -96,7 +100,7 @@ bbin uninstall jus
 
 ### Install with `in-1`
 
-[in-1](https://in-1.cc) is a very simple way to install lots of things quickly and with no prerequisites.
+[in-1](https://in-1.cc) is a simple way to install lots of things quickly and with no prerequisites.
 
 > Note: `in-1` works for Bash, Zsh and Fish. See [the install page](https://in-1.cc/install/) specifics.
 
@@ -136,10 +140,35 @@ For running tasks in projects that contain a `bb.edn`, check out [bbtl](https://
 
 <br>
 
+## Configuration
+Jus looks for a config file at `~/.config/jus/config.edn`
+
+```clojure
+;; Example config.edn for the Jus tui app
+;; Most of these are values used to populate the clj-wizard pickers.
+{
+ ;; Organizations commonly used to publish projects.
+ ;; Combined with the project name to form an identity, e.g.:
+ ;; io.github.gbelson/nucleus, com.hooli/phone
+ :groups     [io.github.gbelson
+              com.hooli]
+
+ ;; People or organizations credited in generated project metadata.
+ :developers ["Gavin Belson" "Hooli, Inc."]
+
+ ;; Various configs for features, such as places where new projects typically live.
+ :tui        {:wizard    {:paths ["~/hooli/projects/"
+                                  "~/xyz/projects"]}
+              :dashboard {:paths ["~/xyz/projects/nucleus"
+                                  "~/xyz/projects/middle-out"
+                                  "~/hooli/the-box"]}
+              :fiddles   {:paths ["~/dev/fiddles"]}}
+ }
+```
+
+
 ## Roadmap 
 Based on usage patterns and subject to community feedback going forward, here is a short list of features being considered:
-
-- Support a [Quickstart/Fiddle wizard flow](https://github.com/paintparty/jus/issues/6)
 
 - Support idiomatic new project templates for additional dialects. Currently, the new project wizard produces a deps.edn project structure and bb.edn for JVM clojure projects. In order of priority, support is planned for:
 
@@ -147,16 +176,14 @@ Based on usage patterns and subject to community feedback going forward, here is
   2. CLJS Browser
   3. CLJS Node
   4. Squint
-  5. nbb
-  6. Jolt
+  5. Jolt
+  6. nbb
 
 - Leverage the TUI to expose the functionality of existing deps.edn project utility libs such as [neil](https://github.com/babashka/neil), similar to how jus currently dispatches to [deps-new](https://github.com/seancorfield/deps-new)
 
 - A search UI for discovery of libs/functions à la [The Clojure Toolbox](https://www.clojure-toolbox.com/), [clojure.land](https://clojure.land/), or [Cloogle](https://cloogle.phronemophobic.com/doc-search.html)
 
 - Creation of a floating modal-panel to leverage for contextual menus and alerts (info, errors, warnings, and query results).
-
-- Lightweight "My Projects" directory/dashboard
 
 - Automated "recent news" aggregator feed for people who want to limit their exposure to the UI of Slack, Reddit, etc.
 

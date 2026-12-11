@@ -1,0 +1,179 @@
+#!/usr/bin/env expect
+# Exercise config confirmation, the shared browser, and README paging in a PTY.
+set timeout 30
+log_user [expr {[info exists env(JUS_PTY_VERBOSE)] ? 1 : 0}]
+set root [exec mktemp -d /tmp/jus-project-dashboard.XXXXXX]
+set home [file join $root home]
+set project [file join $home demo-project]
+set config_home [file join $root config]
+set config_path [file join $config_home jus config.edn]
+file mkdir $project [file dirname $config_path]
+log_file -a [file join $root terminal.log]
+set channel [open $config_path w]
+puts $channel [format {; preserve my settings
+{:tui {:projects {:parent-dirs ["%s" "/unused-favorite"]}}}} $home]
+close $channel
+set channel [open [file join $project README.md] w]
+for {set line 1} {$line <= 80} {incr line} {
+  puts $channel "README line $line"
+}
+close $channel
+
+proc expect_text {text} {
+  expect {
+    -exact $text {}
+    timeout {error "Timed out waiting for '$text' (artifacts: $::root)"}
+    eof {error "Unexpected exit waiting for '$text' (artifacts: $::root)"}
+  }
+}
+
+set driver {
+  (require '[jus.tui.core :as core]
+           '[jus.tui.terminal :as terminal])
+  (System/setProperty "user.home" (System/getenv "JUS_TEST_HOME"))
+  (alter-var-root #'terminal/open-tab!
+                  (constantly (fn [path] (spit (System/getenv "JUS_TEST_TAB_RECORD") path))))
+  (System/exit (core/run-cli!))
+}
+set tab_record [file join $root terminal-tab-path]
+spawn -noecho env "XDG_CONFIG_HOME=$config_home" "JUS_TEST_HOME=$home" "JUS_TEST_TAB_RECORD=$tab_record" bb -e $driver
+stty rows 24 columns 90 < $spawn_out(slave,name)
+expect_text {New Project Wizard}
+send -- "\033\[B\r"
+expect_text {Select Project}
+expect_text {Add an existing project}
+send -- "\r"
+expect_text {Choose from my favorites...}
+expect_text {Browse file tree...}
+send -- "\r"
+expect_text {Choose a favorite directory to browse}
+send -- "\r"
+expect_text {Navigate and select an existing project directory}
+expect_text "$root/"
+expect_text {home}
+send -- "\033"
+expect_text {Choose a favorite directory to browse}
+send -- "\033"
+expect_text {Choose from my favorites...}
+send -- "\033\[B\r"
+expect_text {Navigate and select an existing project directory}
+expect_text "$root/"
+expect_text {home}
+# Parent is row 1; demo-project is row 2.
+send -- "\033\[B\033\[B\r"
+expect_text "$home/"
+expect_text {demo-project}
+send -- "\r"
+expect_text {[:tui :projects :paths]}
+send -- "\033"
+expect_text {Navigate and select an existing project directory}
+set channel [open $config_path r]
+set original [read $channel]
+close $channel
+if {[string first {:paths} $original] >= 0} {error "Cancelling confirmation wrote config"}
+send -- "\r"
+expect_text {[:tui :projects :paths]}
+send -- "\r"
+expect_text {Select Project}
+expect_text {demo-project}
+send -- "\033\[B\r"
+expect_text {Select a task for the project:}
+expect_text {Read the README}
+expect_text {Open README in browser}
+expect_text {Open in a new terminal tab}
+send -- "\033\[B\033\[B\033\[B\r"
+expect_text {Opened a new terminal tab.}
+set channel [open $tab_record r]
+set opened_path [read $channel]
+close $channel
+if {[file normalize $opened_path] ne [file normalize $project]} {error "Opened incorrect project: $opened_path"}
+send -- "\033\[A\033\[A\033\[A"
+send -- "\r"
+expect_text {README line 1}
+send -- "\033\[6~"
+expect_text {README line 12}
+send -- "\033\[F"
+expect_text {README line 80}
+send -- "\033"
+expect_text {Select a task for the project:}
+send -- "\033\[B\033\[B\r"
+expect_text {✓ Wrote}
+expect_text {CHANGELOG.md}
+set channel [open [file join $project CHANGELOG.md] r]
+set changelog [read $channel]
+close $channel
+foreach expected {{# Changelog} {demo-project:} {## Unreleased} {## 0.1.0} {- Initial commit.}} {
+  if {[string first $expected $changelog] < 0} {error "Changelog missing '$expected'"}
+}
+send -- "\033"
+expect_text {Select Project}
+send -- "\003"
+expect eof
+set result [wait]
+if {[lindex $result 3] != 130} {error "Dashboard quit returned $result"}
+set channel [open $config_path r]
+set saved [read $channel]
+close $channel
+foreach expected {{preserve my settings} {/unused-favorite} {demo-project}} {
+  if {[string first $expected $saved] < 0} {error "Config lost '$expected'"}
+}
+# Reopen with a separately registered fiddle and exercise its default selection.
+set fiddle [file join $home fiddles demo-fiddle]
+file mkdir $fiddle
+set channel [open [file join $fiddle scratch.clj] w]
+for {set line 1} {$line <= 80} {incr line} {puts $channel "scratch line $line"}
+close $channel
+set channel [open $config_path w]
+puts $channel [format {{:tui {:projects {:paths ["%s"] :fiddle-paths ["%s"]}}}} $project $fiddle]
+close $channel
+spawn -noecho env "XDG_CONFIG_HOME=$config_home" "JUS_TEST_HOME=$home" bb -e $driver
+stty rows 24 columns 90 < $spawn_out(slave,name)
+expect_text {New Project Wizard}
+send -- "\033\[B\r"
+expect_text {Select Project}
+expect_text {Browse fiddles}
+send -- "\r"
+expect_text {demo-fiddle}
+send -- "\r"
+expect_text {scratch line 1}
+send -- "\033\[F"
+expect_text {scratch line 80}
+send -- "\033"
+expect_text {Browse fiddles}
+send -- "r"
+expect_text {demo-fiddle}
+send -- "\033"
+expect_text {Select Project}
+send -- "\003"
+expect eof
+set result [wait]
+if {[lindex $result 3] != 130} {error "Fiddle browser quit returned $result"}
+# Exercise the shortened wizard with its default ~/jus/fiddles destination.
+spawn -noecho env "XDG_CONFIG_HOME=$config_home" "JUS_TEST_HOME=$home" bb -e $driver
+stty rows 24 columns 90 < $spawn_out(slave,name)
+expect_text {New Project Wizard}
+send -- "\r"
+expect_text {Library}
+send -- "\033\[B\033\[B\r"
+expect_text {Project name}
+send -- "terminal-fiddle\r"
+expect_text {Confirm fiddle destination}
+expect_text {terminal-fiddle}
+send -- "\r"
+expect_text {Project created at}
+expect eof
+set result [wait]
+if {[lindex $result 3] != 0} {error "Fiddle creation returned $result"}
+set created [file join $home jus fiddles terminal-fiddle]
+foreach filename {deps.edn scratch.clj} {
+  if {![file exists [file join $created $filename]]} {error "Fiddle missing $filename"}
+}
+set channel [open $config_path r]
+set saved [read $channel]
+close $channel
+foreach expected {demo-fiddle terminal-fiddle :fiddle-paths} {
+  if {[string first $expected $saved] < 0} {error "Fiddle registration lost '$expected'"}
+}
+log_file
+file delete -force $root
+puts {PASS projects dashboard: project tasks, fiddle browser/paging/refresh, fiddle creation and registration}

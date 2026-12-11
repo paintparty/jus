@@ -2,9 +2,12 @@
   (:require [babashka.fs :as fs]
             [cljfmt.core :as cljfmt]
             [clojure.edn :as edn]
-            [clojure.string :as str])
+            [clojure.string :as str]
+            [jus.tui.projects :as projects]
+            [jus.tui.news.archive :as news-archive]
+            [rewrite-clj.zip :as z])
   (:import (java.nio.charset StandardCharsets)
-           (java.nio.file FileAlreadyExistsException Files LinkOption OpenOption
+           (java.nio.file FileAlreadyExistsException Files LinkOption OpenOption CopyOption StandardCopyOption
                           Path StandardOpenOption)
            (java.nio.file.attribute FileAttribute)))
 
@@ -96,20 +99,46 @@
 (defn normalize-config
   "Normalizes supported config layouts to the nested :tui/:projects shape."
   [config]
-  (let [groups (or (get-in config (conj projects-path :groups))
+  (let [config (or config {})
+        groups (or (get-in config (conj projects-path :groups))
                    (:groups config)
                    [])
         developers (or (get-in config (conj projects-path :developers))
                        (:developers config)
                        [])
-        parent-dirs (or (get-in config (conj projects-path :parent-dirs))
+        parent-dirs (or (get-in config [:tui :wizard :paths])
+                        (get-in config (conj projects-path :parent-dirs))
                         (:parent-dirs config)
-                        [])]
-    (if (and (empty? groups) (empty? developers) (empty? parent-dirs))
+                        [])
+        paths (get-in config (conj projects-path :paths))]
+    (when-not (map? config)
+      (throw (ex-info "Jus config must contain an EDN map." {})))
+    (when (and (some? paths)
+               (not (and (vector? paths) (every? string? paths))))
+      (throw (ex-info "[:tui :projects :paths] must be a vector of directory paths." {})))
+    (if (and (empty? config) (empty? groups) (empty? developers) (empty? parent-dirs) (empty? paths))
       {}
-      {:tui {:projects {:groups groups
-                        :developers developers
-                        :parent-dirs parent-dirs}}})))
+      (-> (apply dissoc config [:groups :developers :parent-dirs])
+          (assoc-in (conj projects-path :groups) groups)
+          (assoc-in (conj projects-path :developers) developers)
+          (assoc-in (conj projects-path :parent-dirs) parent-dirs)))))
+
+(defn project-paths [config]
+  (or (get-in config [:tui :dashboard :paths])
+      (get-in (normalize-config config) (conj projects-path :paths) [])))
+
+(defn news-settings
+  "Validate news independently so a bad subscription does not discard project settings."
+  [config]
+  (let [settings (get-in config [:tui :news])
+        channels (when (map? settings) (:channels settings))]
+    (if (and (or (nil? settings) (map? settings))
+             (or (nil? channels)
+                 (and (vector? channels)
+                      (every? #(and (string? %)
+                                    (news-archive/valid-channel? (str/replace % #"^#" ""))) channels))))
+      {:channels (vec (distinct (map #(str/replace % #"^#" "") channels)))}
+      {:channels [] :error "Invalid [:tui :news :channels]; use a vector of archive channel names."})))
 
 (defn groups
   "Returns configured project groups."
@@ -171,7 +200,13 @@
        "  :projects\n"
        "  {\n"
        (str/join "\n\n" (map #(format-field " " % config) config-fields))
-       "}}}\n"))
+       (when (seq (project-paths config))
+         (str "\n\n  ;; Existing projects shown in Project Dashboard.\n"
+              (format-vector " " ":paths         " (project-paths config))))
+       "}"
+       (when-let [news (get-in config [:tui :news])]
+         (str "\n  :news " (pr-str news)))
+       "}}\n"))
 
 (defn format-config-preview
   "Formats config as deterministic EDN without instructional comments."
@@ -216,3 +251,84 @@
         target
         (finally
           (Files/deleteIfExists temp-file))))))
+
+(defn update-source
+  "Capture the exact config shown at confirmation; malformed files are never overwritten."
+  [path]
+  (when (config-exists? path)
+    (let [source (slurp (str path))]
+      (normalize-config (edn/read-string source))
+      source)))
+
+(defn- assoc-in-source [loc [key & more] value]
+  (if (seq more)
+    (if-let [child (z/get loc key)]
+      (assoc-in-source child more value)
+      (z/assoc loc key (assoc-in {} more value)))
+    (z/assoc loc key value)))
+
+(defn- add-path!
+  "Append a canonical project path, preserving comments and unrelated config.
+   Refuses to replace config changed since the confirmation screen."
+  [path project-path expected-source collection-key new-section]
+  (let [canonical (projects/canonical-path project-path)
+        source (update-source path)]
+    (when-not (fs/directory? canonical)
+      (throw (ex-info "The selected project directory no longer exists." {})))
+    (when-not (= source expected-source)
+      (throw (ex-info "Config changed. Go back and confirm the project again." {})))
+    (let [data (if source (edn/read-string source) {})
+          target-path (if (contains? (:tui data) new-section)
+                        [:tui new-section :paths]
+                        [:tui :projects collection-key])
+          existing (get-in data target-path [])]
+      (when-not (and (vector? existing) (every? string? existing))
+        (throw (ex-info "Saved paths must be a vector of directory paths." {})))
+      (if (some #{canonical} (map projects/canonical-path existing))
+        (normalize-config data)
+        (let [root (z/of-string (or source "{}"))
+              paths-loc (reduce (fn [loc k] (when loc (z/get loc k))) root target-path)
+              edited (if paths-loc
+                       (z/append-child paths-loc canonical)
+                       (assoc-in-source root target-path [canonical]))
+              output (z/root-string edited)
+              ;; Follow a user's config symlink without replacing the link itself.
+              ^Path target (if (config-exists? path)
+                             (.toRealPath (fs/path path) (make-array LinkOption 0))
+                             (.toAbsolutePath (fs/path path)))
+              parent (.getParent target)]
+          (Files/createDirectories parent (make-array FileAttribute 0))
+          (let [temp (Files/createTempFile parent ".config.edn-" ".tmp"
+                                           (make-array FileAttribute 0))]
+            (try
+              (when source
+                (Files/copy target temp (into-array CopyOption
+                                         [StandardCopyOption/REPLACE_EXISTING
+                                          StandardCopyOption/COPY_ATTRIBUTES])))
+              (spit (str temp) output)
+              (when-not (= expected-source (update-source path))
+                (throw (ex-info "Config changed. Go back and confirm the project again." {})))
+              (Files/move temp target (into-array CopyOption
+                                       [StandardCopyOption/ATOMIC_MOVE
+                                        StandardCopyOption/REPLACE_EXISTING]))
+              (normalize-config (edn/read-string output))
+              (finally (Files/deleteIfExists temp)))))))))
+
+(defn add-project! [path project-path expected-source]
+  (add-path! path project-path expected-source :paths :dashboard))
+
+(defn fiddle-paths [config]
+  (let [paths (or (get-in config [:tui :fiddles :paths])
+                  (get-in config [:tui :projects :fiddle-paths]) [])]
+    (when-not (and (vector? paths) (every? string? paths))
+      (throw (ex-info ":fiddle-paths must be a vector of paths." {})))
+    paths))
+
+(defn fiddle-dir [config]
+  (let [directory (get-in config [:tui :projects :fiddle-dir] "~/jus/fiddles")]
+    (when-not (and (string? directory) (not (str/blank? directory)))
+      (throw (ex-info ":fiddle-dir must be a nonblank path." {})))
+    directory))
+
+(defn add-fiddle! [path fiddle-path expected-source]
+  (add-path! path fiddle-path expected-source :fiddle-paths :fiddles))

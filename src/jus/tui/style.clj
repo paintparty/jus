@@ -1,6 +1,6 @@
 (ns jus.tui.style
   (:require [charm.style.core :as charm-style]
-            [babashka.process :refer [shell]]
+            [jus.tui.logo :as logo]
             [clojure.string :as str]))
 
 (def no-color? true)
@@ -13,18 +13,7 @@
 (defn target-os? [s]
   (str/starts-with? (str/lower-case (System/getProperty "os.name" "")) s))
 (def windows? (target-os? "windows"))
-(def windows-10?
-  (delay
-    (try
-      (and windows?
-           (let [build (-> (shell {:out :string} "cmd" "/c" "ver")
-                           :out
-                           (->> (re-find #"\[Version \d+\.\d+\.(\d+)"))
-                           second
-                           parse-long)]
-             (< build 22000)))
-      (catch Exception _
-        false))))
+(def windows-10? logo/windows-10?)
 (def linux? (target-os? "linux"))
 (def mac? (target-os? "mac"))
 (def intel-mac?
@@ -35,7 +24,7 @@
 
 ;; Logo
 
-(def logo (cond @windows-10? "*" mac? "☯" :else "◒"))
+(def logo logo/glyph)
 
 ;; Formatting
 (def margin-inline-start 2)
@@ -57,6 +46,61 @@
 (def success-style (charm-style/style :fg success-hex :bold true))
 (def accent-italic-style (charm-style/style :fg accent-hex :italic true))
 (def italic-style (charm-style/style :italic true))
+
+(def flash-foreground-color-medium
+  "xterm 256 color id (midtone purple) for the Enter confirmation flash.
+  Charm downgrades it at render time to the detected color profile, so on a
+  16 color terminal it becomes the nearest basic color and on an ascii
+  terminal it is dropped, leaving only the bold frames visible."
+  141)
+
+(def flash-background-color
+  "xterm 256 color id (light lavender) for the background accent flash."
+  189)
+
+(def flash-foreground-color-dark
+  "xterm 256 color id (dark purple) for text in the background accent flash."
+  92)
+
+(def flash-foreground-color-light
+  "xterm 256 color id (light purple) for text in the background accent flash."
+  183)
+
+(def flash-foreground-color-adaptive
+  "Flash text color that contrasts with the terminal background: dark purple
+  on a light background, light purple on a dark one. Charm picks the variant
+  at render time from the background it detected at startup."
+  (charm-style/adaptive flash-foreground-color-dark
+                        flash-foreground-color-light))
+
+(def flash-presets
+  "Named Enter confirmation flashes, each a vector of frame styles."
+  (let [bold (charm-style/style :bold true)
+        bold-purple (charm-style/style 
+                     :bold true
+                     :fg flash-foreground-color-medium)]
+    {:foreground-accent
+     [bold-purple bold-purple bold-purple bold-purple]
+
+     :background-accent
+     (let [accent (charm-style/style
+                   :fg flash-foreground-color-adaptive
+                   #_:bg #_flash-background-color)]
+       [accent accent accent accent])}))
+
+(def flash-preset
+  "Which entry of `flash-presets` the app uses."
+  :foreground-accent
+  #_:background-accent
+  )
+
+(def flash-frame-styles
+  "Styles for the Enter confirmation flash, from the active preset."
+  (get flash-presets flash-preset))
+
+(def ^:dynamic *flash-frame*
+  "Index into `flash-frame-styles` while the flash is running, else nil."
+  nil)
 
 (defn style
   "Construct a Charm style."
@@ -113,6 +157,14 @@
   "Primary/emphasized text. Uses SGR bold with the user's terminal foreground."
   [s]
   (sgr "1" s))
+
+(defn selected
+  "Text of the focused menu row. Bold, or the current flash frame while the
+  Enter confirmation flash is running."
+  [s]
+  (if-let [frame *flash-frame*]
+    (charm-style/render (nth flash-frame-styles frame) s)
+    (primary s)))
 
 (defn primary-italic
   [s]
@@ -192,19 +244,19 @@
     label))
 
 (defn helper-lines
-  "Wrap helper text by visible width, preserving authored lines and rendering links."
-  [text width]
+  "Wrap helper text by visible width, optionally relabeling bare URLs."
+  ([text width] (helper-lines text width identity))
+  ([text width bare-label]
   (let [width (max 1 width)
         wrap-line
         (fn [line]
           (let [tokens (re-seq #"\*\*\*([^*]+)\*\*\*|\*\*([^*]+)\*\*|\[([^\]]+)\]\((https?://[^\s)]+)\)([.,;:!?]?)|([^\s]+)" line)
                 words (mapcat
                        (fn [[_ emphasized bold-text label url punctuation plain]]
-                         (let [source (or emphasized bold-text label plain)
-                               link-url (or url
-                                            (when (and plain
-                                                       (re-matches #"https?://[^\s]+" plain))
-                                              plain))
+                         (let [bare-url (when (and plain (re-matches #"https?://[^\s]+" plain))
+                                          plain)
+                               source (or emphasized bold-text label (some-> bare-url bare-label) plain)
+                               link-url (or url bare-url)
                                emphasized? (some? emphasized)
                                bold? (some? bold-text)
                                pieces (vec
@@ -236,4 +288,4 @@
                           :column (+ (if new-line? 0 column)
                                      (count gap) (count visible-text))}))
                      {:lines [""] :column 0} words))))]
-    (vec (mapcat wrap-line (str/split (str text) #"\n" -1)))))
+    (vec (mapcat wrap-line (str/split (str text) #"\n" -1))))))
