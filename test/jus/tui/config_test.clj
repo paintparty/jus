@@ -35,6 +35,35 @@
     (catch clojure.lang.ExceptionInfo error
       (:type (ex-data error)))))
 
+(deftest section-paths-and-legacy-compatibility
+  (let [legacy {:tui {:projects {:parent-dirs ["old-parent"]
+                                  :paths ["old-project"]
+                                  :fiddle-paths ["old-fiddle"]}}}
+        current (assoc-in (assoc-in (assoc-in legacy [:tui :wizard :paths] ["new-parent"])
+                                     [:tui :dashboard :paths] ["new-project"])
+                          [:tui :fiddles :paths] ["new-fiddle"])]
+    (is (= ["old-parent"] (config/parent-dirs legacy)))
+    (is (= ["old-project"] (config/project-paths legacy)))
+    (is (= ["old-fiddle"] (config/fiddle-paths legacy)))
+    (is (= ["new-parent"] (config/parent-dirs current)))
+    (is (= ["new-project"] (config/project-paths current)))
+    (is (= ["new-fiddle"] (config/fiddle-paths current)))
+    (is (= [] (config/parent-dirs (assoc-in current [:tui :wizard :paths] []))))))
+
+(deftest additions-use-configured-sections
+  (let [dir (temp-dir!)
+        path (fs/path dir "config.edn")
+        source "{:tui {:dashboard {:paths []} :fiddles {:paths []}}}"]
+    (try
+      (spit (str path) source)
+      (config/add-project! path (str dir) source)
+      (config/add-fiddle! path (str dir) (slurp (str path)))
+      (let [data (edn/read-string (slurp (str path)))
+            canonical (str (.toRealPath dir (make-array LinkOption 0)))]
+        (is (= [canonical] (get-in data [:tui :dashboard :paths])))
+        (is (= [canonical] (get-in data [:tui :fiddles :paths]))))
+      (finally (delete-tree! dir)))))
+
 (deftype BlockingEdnValue [started proceed])
 
 (defmethod print-method BlockingEdnValue [value writer]

@@ -277,7 +277,11 @@
           (try
             (when (= "lib" (template-name (:template (::request handle))))
               (let [data (readme/write-library-readme! (::request handle))]
-                (git-deps/scaffold! (::target-dir handle) data)))
+                (git-deps/scaffold! (::target-dir handle) data)
+                (spit (io/file (::target-dir handle) "CHANGELOG.md")
+                      (str "# Changelog\n" (get data "PROJECT") ": "
+                           (get data "PROJECT_DESC")
+                           "\n\n\n## Unreleased\n\n\n## 0.1.0\n\n### Added\n- Initial commit.\n"))))
             (format-generated-bb-edn! (::target-dir handle))
             result
             (catch Exception e

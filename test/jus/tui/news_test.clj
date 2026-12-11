@@ -66,7 +66,7 @@
         (is (str/includes? rendered "\u001b]8;;https://example.org/release"))
         (is (str/includes? plain "Release notes"))
         (is (not (str/includes? plain "https://example.org/release")))
-        (is (every? #(<= (ansi-width/string-width %) 21) lines))))
+        (is (every? #(<= (ansi-width/string-width %) 24) lines))))
     (with-redefs [style/hyperlinks-enabled? (constantly false)]
       (is (str/includes? (str/join "\n" (map :text (ui/reader-lines state))) "Release notes")))))
 
@@ -251,6 +251,30 @@
         (let [resized (first (core/update-fn scrolled (msg/window-size 75 18)))]
           (ui/render resized nil "")
           (is (= 1 @calls)))))))
+
+(deftest reader-scrollbar-tracks-position-and-content-size
+  (let [article (post "one" "2026-11-15T01:00:00Z")
+        state (assoc (core/main-menu-state {}) :step :news-reader :news-channel "announcements"
+                     :term-width 90 :term-height 19 :news (loaded-state [article]))
+        top (ui/page (assoc state :news-offset 0))
+        bottom (ui/page state)
+        dim-thumb (style/dim "░")
+        thumb-rows (fn [page]
+                     (keep-indexed (fn [i line]
+                                     (when (str/includes? line dim-thumb) i))
+                                   (str/split-lines (:rendered page))))
+        top-rows (thumb-rows top)
+        bottom-rows (thumb-rows bottom)
+        longer (ui/page (assoc state :news (loaded-state [(update article :text str "\n" (:text article))])))
+        fits (ui/page (assoc state :term-height 50))
+        narrow (ui/page (assoc state :term-width 30 :news-offset 0))]
+    (is (= [2 3 4] top-rows))
+    (is (= [5 6 7] bottom-rows))
+    (is (< (count (thumb-rows longer)) (count bottom-rows)))
+    (is (empty? (thumb-rows fits)))
+    (is (some #(str/starts-with? % " │    Alex") (str/split-lines (core/strip-ansi (:rendered top)))))
+    (is (some #(str/starts-with? % " │ Alex") (str/split-lines (core/strip-ansi (:rendered narrow)))))
+    (is (every? #(= 29 (ansi-width/string-width %)) (str/split-lines (:rendered narrow))))))
 
 
 (deftest news-reader-layout-and-bottom-following

@@ -36,7 +36,10 @@
   "Start a loopback Grip server for the README and open its URL in the browser."
   [readme-path open-url!]
   (let [grip (or (fs/which "grip")
-                 (throw (ex-info "Grip is required for browser previews. Install grip and put it on your PATH." {})))
+                 (throw (ex-info (str "Grip is required for opening README in browser.\n"
+                                      "Install grip and put it on your PATH.\n"
+                                      "https://github.com/joeyespo/grip#installation")
+                                 {})))
         readme (str (fs/absolutize readme-path))]
     (loop [port 6419]
       (when (> port 65535)

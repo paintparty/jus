@@ -1194,7 +1194,7 @@
     (is (str/includes? rendered "New project path:"))
     (is (str/includes? rendered (style/primary "/tmp/projects/my-lib")))
     (is (str/includes? rendered
-                       (style/secondary "Add additional parent dirs under :tui :projects in config.edn")))))
+                       (style/secondary "Add paths under :tui :wizard in config.edn")))))
 
 (deftest location-browser-follows-focus-within-short-terminal-menus
   (let [height 16

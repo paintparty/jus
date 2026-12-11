@@ -9,7 +9,8 @@
             [jus.tui.core :as core]
             [jus.tui.grip :as grip]
             [jus.tui.markdown :as markdown]
-            [jus.tui.projects :as projects])
+            [jus.tui.projects :as projects]
+            [jus.tui.style :as style])
   (:import (java.io ByteArrayInputStream)
            (java.nio.file Files)
            (java.nio.file.attribute FileTime)))
@@ -47,7 +48,7 @@
            [written _] (complete (event chosen :enter))
            after (core/strip-ansi (core/view written))
            changelog (str (fs/path root "CHANGELOG.md"))]
-       (is (str/includes? before "Command Central ╱ demo"))
+       (is (str/includes? before "Project Dashboard ╱ demo"))
        (is (str/includes? before "Select a task for the project: demo"))
        (is (str/includes? before "Create a CHANGELOG"))
        (is (not (str/includes? before (str root))))
@@ -144,11 +145,21 @@
                  (is (str/includes? (:error failed) "Unable to open the README preview"))
                  (is (nil? (:project-task-message failed)))
                  (is @stopped))))))
-       (with-redefs [fs/which (constantly nil)]
-         (let [[failed _] (complete (event state :enter))]
+       (with-redefs [fs/which (constantly nil)
+                     style/hyperlinks-enabled? (constantly true)]
+         (let [[failed _] (complete (event state :enter))
+               screen (core/view failed)
+               install-url "https://github.com/joeyespo/grip#installation"]
            (is (false? (:dashboard-busy? failed)))
            (is (= 1 (:menu-idx failed)))
-           (is (str/includes? (:error failed) "Grip is required"))
+           (is (str/includes? screen
+                              (str "\033]8;;" install-url "\033\\"
+                                   "\033[4m" install-url "\033[24m\033]8;;\033\\")))
+           (is (str/includes? (str/replace (core/strip-ansi screen) #"\033\]8;;[^\033]*\033\\" "")
+                              (str "\n  Grip is required for opening README in browser."
+                                   "\n  Install grip and put it on your PATH."
+                                   "\n  " install-url
+                                   "\n\n  Enter: next, ↑↓: menus, Esc: back, Ctrl-C: quit")))
            (is (nil? (:project-task-message failed)))))))))
 
 (deftest readme-layout-is-cached-and-resize-results-cannot-overwrite-newer-layouts
@@ -403,7 +414,7 @@
     (is (not (str/includes? screen "14 days")))
     (is (str/includes? screen "R: refresh projects list"))))
 
-(deftest opening-and-refreshing-projects-reloads-config-and-selects-add
+(deftest opening-caches-projects-and-refresh-reloads-config
   (temporary
    (fn [root]
      (let [config-path (fs/path root "config.edn")
@@ -423,7 +434,7 @@
            (is (str/includes? (core/strip-ansi (core/view opened)) "> Add an existing project"))
            (write-config! [(str second-project)])
            (let [[reopened _] (complete (event main :enter))]
-             (is (= [(str second-project)] (config/project-paths (:global-config reopened))))
+             (is (= [(str first-project)] (config/project-paths (:global-config reopened))))
              (is (str/includes? (core/strip-ansi (core/view reopened)) "> Add an existing project"))
              (write-config! [])
              (let [[refreshed _] (complete (event reopened "r"))]

@@ -100,7 +100,7 @@ bbin uninstall jus
 
 ### Install with `in-1`
 
-[in-1](https://in-1.cc) is a very simple way to install lots of things quickly and with no prerequisites.
+[in-1](https://in-1.cc) is a simple way to install lots of things quickly and with no prerequisites.
 
 > Note: `in-1` works for Bash, Zsh and Fish. See [the install page](https://in-1.cc/install/) specifics.
 
@@ -140,120 +140,32 @@ For running tasks in projects that contain a `bb.edn`, check out [bbtl](https://
 
 <br>
 
-## Command Central
-
-Choose **Command Central** to browse existing projects and read their READMEs.
-Use **Add an existing project**, then **Choose from my favorites...** to start browsing
-from a configured `:parent-dirs` directory, or **Browse file tree...** to start
-at home. Confirm the project directory and config destination before saving.
-You can also edit
-`~/.config/jus/config.edn` (or `$XDG_CONFIG_HOME/jus/config.edn`) directly:
+## Configuration
+Jus looks for a config file at `~/.config/jus/config.edn`
 
 ```clojure
-{:tui {:projects {:paths ["~/Developer/my-app"
-                         "/absolute/path/to/another-project"]}}}
+;; Example config.edn for the Jus tui app
+;; Most of these are values used to populate the clj-wizard pickers.
+{
+ ;; Organizations commonly used to publish projects.
+ ;; Combined with the project name to form an identity, e.g.:
+ ;; io.github.gbelson/nucleus, com.hooli/phone
+ :groups     [io.github.gbelson
+              com.hooli]
+
+ ;; People or organizations credited in generated project metadata.
+ :developers ["Gavin Belson" "Hooli, Inc."]
+
+ ;; Various configs for features, such as places where new projects typically live.
+ :tui        {:wizard    {:paths ["~/hooli/projects/"
+                                  "~/xyz/projects"]}
+              :dashboard {:paths ["~/xyz/projects/nucleus"
+                                  "~/xyz/projects/middle-out"
+                                  "~/hooli/the-box"]}
+              :fiddles   {:paths ["~/dev/fiddles"]}}
+ }
 ```
 
-Keep any existing `:groups`, `:developers`, and `:parent-dirs` in that same map.
-Only explicitly listed projects appear. Jus does not discover projects by
-scanning your home directory or the new-project wizard's favorite directories.
-
-The five most recently modified projects from the last 14 days appear first;
-the remaining projects sort alphabetically. Activity uses file modification
-times, including nested source files, rather than when you open a project in
-Jus. Common generated directories (`.git`, `target`, `node_modules`, caches,
-and build outputs) and symbolic links are skipped. Each scan is bounded to
-20,000 entries, 24 levels, and one second per project; incomplete scans are
-identified in the dashboard. Opening Command Central automatically reloads
-config and refreshes activity. Press **R** to refresh the projects list while
-the dashboard is open. **Browse fiddles** is selected initially when fiddles are saved; otherwise
-**Add an existing project** is selected.
-
-**Read the README** opens an existing top-level README, preferring Markdown.
-Markdown is rendered with [Glow](https://github.com/charmbracelet/glow) when it
-is installed on your `PATH` (`brew install glow` on macOS). Images appear as
-dim, padded boxes labeled with their filenames. Without Glow, the viewer falls back to text.
-Use arrows to scroll, Space/PgDn/PgUp to page, Home/End to jump, and Escape to
-return. The README wizard, test wizard, review wizard, and reorientation tasks
-are outside this first version.
-
-**Open README in browser** starts a live preview with [Grip](https://github.com/joeyespo/grip)
-and opens it in your default browser. Install `grip` on your `PATH` to use this task
-(`brew install grip` on macOS or `pip install grip`). Jus starts at port `6419` and
-tries the next port if it is in use. The preview runs until you quit Jus, and Grip
-uses GitHub's Markdown API to render the README.
-
-**Create a CHANGELOG** appears when the project has no `CHANGELOG.md`. It creates
-the starter changelog without replacing an existing file and reports the result
-below the task menu. The description comes from `deps.edn` metadata or the README.
-
-**Open in a new terminal tab** starts a shell in the selected project directory
-in Ghostty 1.3 or newer on macOS. Jus stays open in the original tab.
-
-## Fiddles
-
-Choose **Fiddle** in the New Project Wizard, enter a name, and confirm the full
-path. Jus creates just `deps.edn` (`{:paths ["."]}`) and `scratch.clj`, with a
-`scratch` namespace and a comment-form example. Open that file in your editor
-to experiment. No extra dependencies or REPL startup are required by the wizard.
-
-Fiddles default to `~/jus/fiddles/<name>`. Override the parent directory in your
-existing config:
-
-```clojure
-{:tui {:projects {:fiddle-dir "~/experiments"}}}
-```
-
-Jus automatically saves created fiddle paths under `:fiddle-paths` in that same
-map, preserving other settings. **Browse fiddles** appears first in Command
-Central when paths are saved, and is selected by default. Fiddles appear in
-this separate list, sorted by file modification time. Select one to see its
-full path and scroll through a read-only view of `scratch.clj`. Escape returns
-to the list; **R** refreshes config and activity. Missing directories remain
-visible as unavailable. Edit `:fiddle-paths` to remove saved entries.
-
-Existing destinations are never overwritten. If registration fails after
-creation, the wizard preserves the files and offers **Retry saving fiddle**;
-retrying saves only the path. Fiddles are persistent and are never cleaned up
-automatically.
-
-## Newsfeed
-
-Add public Clojurians archive channels to `~/.config/jus/config.edn`
-(or `$XDG_CONFIG_HOME/jus/config.edn`), alongside the existing `:projects` map:
-
-```clojure
-{:tui {:projects {;; Keep your existing project settings here.
-                 }
-       :news {:channels ["announcements" "releases" "events"]}}}
-```
-
-The main menu hides **Newsfeed** by default. Set `dev-newsfeed?` in `jus.tui.core`
-to `true` in a development checkout to show it when channels are configured.
-Restart Jus after changing subscriptions. Choose a channel to read its top-level
-posts from the last seven UTC calendar days, oldest first, with the latest posts
-at the bottom. Counts show recent posts. Empty channels remain visible with `(0)`.
-
-Newsfeed is currently in a development-only static mode: it displays the existing
-local cache without contacting the archive or changing the cache. The source
-switch `fetch-enabled?` in `jus.tui.news.runtime` controls live fetching. Cached
-posts remain visible even after their original seven-day window passes.
-
-When live fetching is enabled, Jus caches the last seven UTC days and reserves
-refresh batches at most once every 30 minutes while open. It fetches missing days
-and checks today and yesterday for delayed updates, with sequential requests and
-backoff on errors. There is no Slack login or persistent read tracking.
-
-Links use the text supplied by the archive. When the archive only supplies a
-URL, Jus uses a short label based on the destination. Older cache entries may
-show extra text where the original link boundaries were lost.
-
-**View in Slack** opens the original message in the Slack desktop app.
-**Web** gives you the regular Slack permalink for the same message. The
-source mapping `slack-channel-ids` in `jus.tui.news.archive` currently includes
-`announcements` and `ai-assisted-coding`; other channels show “Slack link unavailable” until their IDs
-are added. Slack access requires membership in the workspace. Use arrows to scroll,
-Space/PgDn/PgUp to page, Home/End to jump, and Escape to return to channels.
 
 ## Roadmap 
 Based on usage patterns and subject to community feedback going forward, here is a short list of features being considered:
@@ -264,8 +176,8 @@ Based on usage patterns and subject to community feedback going forward, here is
   2. CLJS Browser
   3. CLJS Node
   4. Squint
-  5. nbb
-  6. Jolt
+  5. Jolt
+  6. nbb
 
 - Leverage the TUI to expose the functionality of existing deps.edn project utility libs such as [neil](https://github.com/babashka/neil), similar to how jus currently dispatches to [deps-new](https://github.com/seancorfield/deps-new)
 

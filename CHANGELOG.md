@@ -1,5 +1,26 @@
 # Changelog
 [Jus](https://github.com/paintparty/jus): A TUI app for Clojure dialects 
+Highlights from this release:
+
+## 0.5.0
+
+**Project Dashboard** [#35](https://github.com/paintparty/jus/issues/35)
+- Organize a list of local projects in one place
+- Recent projects float to the top
+- Open new tab at project's root folder
+- Page the project's readme inside jus
+- Open the project's readme in a browser with grip [#37](https://github.com/paintparty/jus/issues/37)
+
+
+**New Project Wizard**
+- New project type: Fiddle [#6](https://github.com/paintparty/jus/issues/6)
+- Add changelog.md to lib template. page [#36](https://github.com/paintparty/jus/issues/36)
+
+**UI**
+- Add active state (purple flash) [#7](https://github.com/paintparty/jus/issues/7)
+- Resizing bug on windows fixed thanks to bb and charm patches from @borkdude and @timo :pray:
+- Fix bugs with closing interactive repl [#34](https://github.com/paintparty/jus/issues/34)
+
 
 
 ## 0.4.0

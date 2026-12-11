@@ -103,6 +103,8 @@
          :bb-edn    (file-exists? (str target "/bb.edn"))
          :bb-content (slurp (str target "/bb.edn"))
          :readme (slurp (str target "/README.md"))
+         :changelog (when (file-exists? (str target "/CHANGELOG.md"))
+                      (slurp (str target "/CHANGELOG.md")))
          :git-doc (when (file-exists? (str target "/docs/git-deps.md"))
                     (slurp (str target "/docs/git-deps.md")))
          :git-template (when (file-exists? (str target "/docs/git-deps.template.md"))
@@ -118,7 +120,7 @@
 (deftest pinned-deps-new-creates-isolated-library-and-application-projects
   (doseq [template [:lib :app]]
     (testing (name template)
-      (let [{:keys [result target bb-edn bb-content source readme git-doc git-template]}
+      (let [{:keys [result target bb-edn bb-content source readme changelog git-doc git-template]}
             (generated-project-result template)]
         (is (= 0 (:exit-code result)))
         (is (str/includes? (:out result) "Creating project from"))
@@ -131,6 +133,7 @@
         (is source)
         (if (= :lib template)
           (do
+            (is (= "# Changelog\ngenerator-lib: FIXME: my new library.\n\n\n## Unreleased\n\n\n## 0.1.0\n\n### Added\n- Initial commit.\n" changelog))
             (is (str/starts-with? readme "# generator-lib\n\n**FIXME: my new library.**<br>"))
             (is (str/includes? readme "io.github.jus/generator-lib {:mvn/version \"0.1.0\"}"))
             (is (str/includes? readme "(require '[jus.generator-lib])"))
@@ -150,6 +153,7 @@
             (is (str/includes? readme "Run the project directly, via `:exec-fn`:"))
             (is (nil? git-doc))
             (is (nil? git-template))
+            (is (str/starts-with? changelog "# Change Log"))
             (is (not (str/includes? bb-content "git-deps-docs")))
             (is (not (str/includes? readme "## Quick comparison (FIX ME)")))))))))
 

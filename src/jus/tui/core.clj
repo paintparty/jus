@@ -113,7 +113,7 @@
    :wizard           (let [l "New Project Wizard"]
                        {:label     l
                         :nav-label "Project Wizard"})
-   :projects         {:label "Command Central" :nav-label "Command Central"}
+   :projects         {:label "Project Dashboard" :nav-label "Project Dashboard"}
    :news             {:label "Newsfeed" :nav-label "Newsfeed"}
    :repl             (let [l "Launch Interactive REPL"]
                        {:label     l
@@ -582,6 +582,8 @@
                 :else (style/primary ch)))
             message))))
 
+(declare preload-dashboard)
+
 (defn init
   "Charm.clj init. Returns [initial-state cmd]."
   []
@@ -589,7 +591,7 @@
         state (if-not (config/config-exists? path)
                 (assoc (main-menu-state {}) :global-config-exists? false)
                 (main-menu-state (config/load-config path)))]
-    (animation/initialize-main-menu state)))
+    (animation/initialize-main-menu (preload-dashboard state))))
 
 (def flash-on-enter?
   "Flash the focused menu row (bold, medium purple, bold)
@@ -871,10 +873,31 @@
 (defn- browse-existing-project [state directory mode]
   (let [path (projects/canonical-path directory)]
     (when-not (fs/directory? path)
-      (throw (ex-info "Favorite directory is unavailable. Update :parent-dirs in config.edn." {})))
+      (throw (ex-info "Favorite directory is unavailable. Update [:tui :wizard :paths] in config.edn." {})))
     (assoc state :step :project-browse :nav-path path :browse-existing? true
            :project-location-mode mode
            :nav-items (build-browse-items path) :nav-idx 0 :error nil)))
+
+(defn- dashboard-data []
+  (let [{:keys [config error]} (config/load-config-result (config/global-config-path))
+        _ (when error (throw error))
+        fiddle-catalog (fiddles/catalog (config/fiddle-paths config))
+        fiddle-paths (set (map :path fiddle-catalog))]
+    {:config config
+     :fiddle-catalog fiddle-catalog
+     :catalog (projects/catalog
+               (remove (fn [path]
+                         (contains? fiddle-paths
+                                    (try (projects/canonical-path path)
+                                         (catch Exception _ path))))
+                       (config/project-paths config))
+               (System/currentTimeMillis))}))
+
+(defn- preload-dashboard [state]
+  (try
+    (let [{:keys [config fiddle-catalog catalog]} (dashboard-data)]
+      (assoc state :global-config config :fiddle-catalog fiddle-catalog :catalog catalog))
+    (catch Exception _ state)))
 
 (defn- dashboard-load [state]
   (let [request (random-uuid)]
@@ -883,19 +906,7 @@
      (program/cmd
       (fn []
         (try
-          (let [{:keys [config error]} (config/load-config-result (config/global-config-path))
-                _ (when error (throw error))
-                fiddle-catalog (fiddles/catalog (config/fiddle-paths config))
-                fiddle-paths (set (map :path fiddle-catalog))]
-            {:type :dashboard-loaded :request request :config config
-             :fiddle-catalog fiddle-catalog
-             :catalog (projects/catalog
-                       (remove (fn [path]
-                                 (contains? fiddle-paths
-                                            (try (projects/canonical-path path)
-                                                 (catch Exception _ path))))
-                               (config/project-paths config))
-                       (System/currentTimeMillis))})
+          (assoc (dashboard-data) :type :dashboard-loaded :request request)
           (catch Exception error
             {:type :dashboard-loaded :request request :error (.getMessage error)}))))]))
 
@@ -1383,7 +1394,9 @@
           :repl [(assoc state :step :repl-menu :menu-idx 0 :error nil
                         :repl-installed (repls/installed-ids)) nil]
 
-          :projects (dashboard-load state)
+          :projects (if (:catalog state)
+                      [(assoc state :step :projects :menu-idx 0 :error nil) nil]
+                      (dashboard-load state))
 
           :news [(assoc state :step :news-channels :news-index 0
                         :news-menu-idx (:menu-idx state) :error nil) nil]
@@ -1644,8 +1657,8 @@
                   :list
                   (if (empty? cfg-parents)
                     [(assoc state
-                            :error (str "No :parent-dirs configured under "
-                                        "[:tui :projects] in config.edn"
+                            :error (str "No paths configured under "
+                                        "[:tui :wizard] in config.edn"
                                         ". Choose Browse instead")) nil]
                     [(-> state
                          (assoc :step      :parent-dir-select
@@ -2543,7 +2556,9 @@
     (str (str/join "\n"
                    (mapcat field [["Project:" (:pending-project state)]
                                   ["Config:" (:project-config-path state)]
-                                  ["Append to:" "[:tui :projects :paths]"]]))
+                                  ["Append to:" (if (contains? (:tui (:global-config state)) :dashboard)
+                                                  "[:tui :dashboard :paths]"
+                                                  "[:tui :projects :paths]")]]))
          "\n" (render-list ["Yes, add project" "Choose a different directory"]
                              (:menu-idx state) (:term-width state) 2))))
 
@@ -2551,6 +2566,9 @@
   (let [step (:step state)
         selected (:selected-project state)
         page (when (#{:project-readme :fiddle-view} step) (readme-page state))
+        error (:error state)
+        warning-lines (when (and (= step :project-tasks) error (str/includes? error "\n"))
+                        (style/helper-lines error (- (:term-width state) 2)))
         prompt (case step
                  :projects "Select Project"
                  :fiddles "Browse fiddles"
@@ -2562,7 +2580,7 @@
                  :project-tasks (str "Select a task for the project: " (:label selected))
                  :project-readme (display-user-path (get-in state [:readme :path])))]
     (str (main-menu-logo-prefix) main-menu-logo-with-nav
-         (style/italic "Command Central")
+         (style/italic "Project Dashboard")
          (when (#{:project-tasks :project-readme} step)
            (str nav-separator (style/italic (:label selected))))
          "\n\n\n"
@@ -2607,7 +2625,10 @@
                                                               (max 1 (- (:term-width state) 4)))))))
          (when (:dashboard-busy? state)
            (str "\n  " (if (= step :project-tasks) "Working..." "Adding project...")))
-         (when-let [error (:error state)] (str "\n  " (style/error error)))
+         (when error
+           (str "\n  " (if warning-lines
+                           (str/join "\n  " warning-lines)
+                           (style/error error))))
          (when (and page (or (:readme-rendering? state) (get-in state [:readme :notice])))
            (str "\n  " (style/secondary
                            (if (:readme-rendering? state)
@@ -2617,7 +2638,8 @@
            (str "↑↓: scroll, Space/PgDn/PgUp: page, Esc: back  "
                 (inc (:offset page)) "–" (+ (:offset page) (:visible-lines page))
                 "/" (:total-lines page))
-           "Enter: next, ↑↓: menus, Esc: back, Ctrl-C: quit"))
+           "Enter: next, ↑↓: menus, Esc: back, Ctrl-C: quit")
+                        (if warning-lines 1 2))
          "\n")))
 
 (declare view*)
@@ -2823,7 +2845,7 @@
              (let [parent-dirs (config/parent-dirs (:global-config state))]
                (if (empty? parent-dirs)
                  (str "\n  "
-                      (style/primary "No :parent-dirs configured under :tui :projects")
+                      (style/primary "No paths configured under :tui :wizard")
                       "\n\n  "
                       (helper-text "Press Escape to go back and choose Browse instead."))
                  (str (render-parent-dirs
@@ -2837,7 +2859,7 @@
                               (if (str/ends-with? parent-dir "/") parent-dir (str parent-dir "/")))
                             (text-input/value (:project-name state))))
                       "\n\n  "
-                      (helper-text "Add additional parent dirs under :tui :projects in config.edn"))))
+                      (helper-text "Add paths under :tui :wizard in config.edn"))))
 
              :path-confirm
              (render-browse state)
@@ -3028,8 +3050,9 @@
         _                            (when error
                                        (config/report-config-load-error!
                                         path error location))
-        initial-state                 (assoc (main-menu-state config)
-                                             :global-config-exists? exists?)]
+        initial-state                 (preload-dashboard
+                                       (assoc (main-menu-state config)
+                                              :global-config-exists? exists?))]
     (loop [state initial-state
            opening? true]
       (let [channels (:channels (config/news-settings (:global-config state)))

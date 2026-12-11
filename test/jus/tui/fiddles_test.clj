@@ -38,13 +38,15 @@
 (deftest creation-is-minimal-and-never-overwrites
   (temporary
    (fn [root]
-     (let [target (str (fs/path root "nested" "demo"))]
+     (let [target (str (fs/path root "nested" "demo"))
+           scratch-path (str (fs/path target "scratch.clj"))]
        (fiddles/create! target)
        (is (= #{"deps.edn" "scratch.clj"} (set (map #(str (fs/file-name %)) (fs/list-dir target)))))
        (is (= {:paths ["."]} (edn/read-string (slurp (str (fs/path target "deps.edn"))))))
-       (is (str/includes? (slurp (str (fs/path target "scratch.clj"))) "(ns scratch)"))
-       (is (thrown? Exception (fiddles/create! target)))
-       (is (str/includes? (slurp (str (fs/path target "scratch.clj"))) "(+ 1 2)"))
+       (let [scratch (slurp scratch-path)]
+         (is (str/starts-with? scratch "(ns scratch)\n\n;; This is a comment\n(defn fizz-buzz\n"))
+         (is (thrown? Exception (fiddles/create! target)))
+         (is (= scratch (slurp scratch-path))))
        (spit (str (fs/path root "file")) "keep")
        (is (thrown? Exception (fiddles/create! (str (fs/path root "file")))))
        (is (= "keep" (slurp (str (fs/path root "file")))))

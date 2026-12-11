@@ -42,10 +42,22 @@
   (max 1 (- (:term-height state) 12
             (count (style/helper-lines (status-text state) (max 1 (- (:term-width state) 4)))))))
 
-(defn- overflow-row [inner-width arrow hidden]
-  (let [label (str "  " arrow " " hidden " more lines")]
+(defn- reader-padding [term-width]
+  (cond
+    (< term-width 12) 0
+    (< term-width 40) 1
+    (< term-width 60) 2
+    :else 4))
+
+(defn- overflow-row [inner-width padding arrow hidden]
+  (let [prefix (str (apply str (repeat (min padding 2) " ")) arrow " " hidden)
+        full-label (str prefix " more lines")
+        label (if (<= (ansi-width/string-width full-label) inner-width)
+                full-label
+                (ansi-width/truncate prefix inner-width :tail ""))
+        spaces (max 0 (- inner-width (ansi-width/string-width label)))]
     (str " " (style/sgr "2" "│") (style/secondary label)
-         (apply str (repeat (max 0 (- inner-width (count label)) ) " "))
+         (apply str (repeat spaces " "))
          (style/sgr "2" "│"))))
 
 (defn- dim-emoji [line]
@@ -103,9 +115,11 @@
 
 (defn reader-lines [state]
   (let [channel (:news-channel state)
-        inner-width (max 4 (- (:term-width state) 4))
-        width (max 1 (min 70 (- inner-width 5)))
-        divider (style/secondary (apply str (repeat (max 0 (- inner-width 8)) "─")))]
+        term-width (:term-width state)
+        inner-width (max 0 (- term-width 4))
+        available (- inner-width (reader-padding term-width) 1)
+        width (max 1 (min 70 available))
+        divider (style/secondary (apply str (repeat (max 0 (- available 3)) "─")))]
     (vec
      (mapcat
       (fn [[post-index {:keys [id timestamp author text segments url reactions]}]]
@@ -167,11 +181,14 @@
      :max-offset max-offset}))
 
 (defn page [state]
-  (let [lines (page-text state)]
-    (content/page-lines lines (:term-width state) (height state)
+  (let [lines (page-text state)
+        term-width (:term-width state)
+        padding (reader-padding term-width)]
+    (content/page-lines lines term-width (height state)
                         (or (:news-offset state) (count lines))
-                        {:padding-start 4
-                         :render-overflow #(overflow-row (- (:term-width state) 4) %1 %2)})))
+                        {:padding-start padding
+                         :scrollbar? true
+                         :render-overflow (partial overflow-row (max 0 (- term-width 4)) padding)})))
 
 (defn preserve-position [old-state new-state]
   (if (and (= :news-reader (:step old-state)) (some? (:news-offset old-state)))

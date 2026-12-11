@@ -17,7 +17,19 @@
     (Files/createDirectory path (make-array FileAttribute 0))
     (try
       (spit (str (.resolve path "deps.edn")) "{:paths [\".\"]}\n")
-      (spit (str (.resolve path "scratch.clj")) "(ns scratch)\n\n(comment\n  (+ 1 2))\n")
+      (spit (str (.resolve path "scratch.clj"))
+            (str "(ns scratch)\n\n"
+                 ";; This is a comment\n"
+                 "(defn fizz-buzz\n"
+                 "  [n]\n"
+                 "  (cond\n"
+                 "    (zero? (mod n (* 5 3)))\n"
+                 "    \"FizzBuzz\"\n\n"
+                 "    (zero? (mod n 5))\n"
+                 "    \"Buzz\"\n\n"
+                 "    (zero? (mod n 3))\n"
+                 "    \"Fizz\"\n\n"
+                 "    :else n))\n"))
       (projects/canonical-path target)
       (catch Exception error
         (doseq [file ["scratch.clj" "deps.edn"]]

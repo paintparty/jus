@@ -106,7 +106,8 @@
         developers (or (get-in config (conj projects-path :developers))
                        (:developers config)
                        [])
-        parent-dirs (or (get-in config (conj projects-path :parent-dirs))
+        parent-dirs (or (get-in config [:tui :wizard :paths])
+                        (get-in config (conj projects-path :parent-dirs))
                         (:parent-dirs config)
                         [])
         paths (get-in config (conj projects-path :paths))]
@@ -123,7 +124,8 @@
           (assoc-in (conj projects-path :parent-dirs) parent-dirs)))))
 
 (defn project-paths [config]
-  (get-in (normalize-config config) (conj projects-path :paths) []))
+  (or (get-in config [:tui :dashboard :paths])
+      (get-in (normalize-config config) (conj projects-path :paths) [])))
 
 (defn news-settings
   "Validate news independently so a bad subscription does not discard project settings."
@@ -199,7 +201,7 @@
        "  {\n"
        (str/join "\n\n" (map #(format-field " " % config) config-fields))
        (when (seq (project-paths config))
-         (str "\n\n  ;; Existing projects shown in Command Central.\n"
+         (str "\n\n  ;; Existing projects shown in Project Dashboard.\n"
               (format-vector " " ":paths         " (project-paths config))))
        "}"
        (when-let [news (get-in config [:tui :news])]
@@ -268,7 +270,7 @@
 (defn- add-path!
   "Append a canonical project path, preserving comments and unrelated config.
    Refuses to replace config changed since the confirmation screen."
-  [path project-path expected-source collection-key]
+  [path project-path expected-source collection-key new-section]
   (let [canonical (projects/canonical-path project-path)
         source (update-source path)]
     (when-not (fs/directory? canonical)
@@ -276,16 +278,19 @@
     (when-not (= source expected-source)
       (throw (ex-info "Config changed. Go back and confirm the project again." {})))
     (let [data (if source (edn/read-string source) {})
-          existing (get-in (normalize-config data) [:tui :projects collection-key] [])]
+          target-path (if (contains? (:tui data) new-section)
+                        [:tui new-section :paths]
+                        [:tui :projects collection-key])
+          existing (get-in data target-path [])]
       (when-not (and (vector? existing) (every? string? existing))
         (throw (ex-info "Saved paths must be a vector of directory paths." {})))
       (if (some #{canonical} (map projects/canonical-path existing))
         (normalize-config data)
         (let [root (z/of-string (or source "{}"))
-              paths-loc (some-> root (z/get :tui) (z/get :projects) (z/get collection-key))
+              paths-loc (reduce (fn [loc k] (when loc (z/get loc k))) root target-path)
               edited (if paths-loc
                        (z/append-child paths-loc canonical)
-                       (assoc-in-source root [:tui :projects collection-key] [canonical]))
+                       (assoc-in-source root target-path [canonical]))
               output (z/root-string edited)
               ;; Follow a user's config symlink without replacing the link itself.
               ^Path target (if (config-exists? path)
@@ -310,10 +315,11 @@
               (finally (Files/deleteIfExists temp)))))))))
 
 (defn add-project! [path project-path expected-source]
-  (add-path! path project-path expected-source :paths))
+  (add-path! path project-path expected-source :paths :dashboard))
 
 (defn fiddle-paths [config]
-  (let [paths (get-in config [:tui :projects :fiddle-paths] [])]
+  (let [paths (or (get-in config [:tui :fiddles :paths])
+                  (get-in config [:tui :projects :fiddle-paths]) [])]
     (when-not (and (vector? paths) (every? string? paths))
       (throw (ex-info ":fiddle-paths must be a vector of paths." {})))
     paths))
@@ -325,4 +331,4 @@
     directory))
 
 (defn add-fiddle! [path fiddle-path expected-source]
-  (add-path! path fiddle-path expected-source :fiddle-paths))
+  (add-path! path fiddle-path expected-source :fiddle-paths :fiddles))
